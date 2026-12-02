@@ -58,6 +58,7 @@ function solve(
     floorPerTechDay?: number;
     improveIterations?: number;
     workday?: { start: number; end: number };
+    bookedGapFloor?: { reactif: number; preventif: number } | null;
   },
 ) {
   const points = [
@@ -79,6 +80,7 @@ function solve(
     floorPerTechDay: extra?.floorPerTechDay,
     improveIterations: extra?.improveIterations ?? 2000,
     workday: extra?.workday,
+    ...(extra && "bookedGapFloor" in extra ? { bookedGapFloor: extra.bookedGapFloor } : {}),
   });
 }
 
@@ -718,3 +720,63 @@ describe("objectif : plus d'appels par technicien et par jour", () => {
   });
 });
 
+
+describe("rendez-vous fixes rapprochés et départ avant 8 h", () => {
+  const booked = (id: string, heure: string, lat: number) =>
+    call({
+      id,
+      ville: "Montréal",
+      type: "reactif",
+      planifie: true,
+      heure,
+      scheduledOn: "2026-11-11",
+      techId: "1",
+      openedAt: "2026-11-10",
+      lat,
+      lng: -73.57,
+    });
+
+  it("garde deux rendez-vous réservés à 1 h 30 d'écart en ramenant la durée du premier", () => {
+    const calls = [booked("R1", "09:30", 45.5), booked("R2", "11:00", 45.502)];
+    const result = solve(calls, [tech("1")], { horizonDays: 1 });
+    const route = result.days[0].routes.find((item) => item.techId === "1");
+    assert.ok(route);
+    assert.deepEqual(route.stops.map((stop) => stop.appel.id), ["R1", "R2"]);
+    const first = route.stops[0];
+    assert.ok(first.minutesOnSite >= 60 && first.minutesOnSite <= 90, `${first.minutesOnSite} min`);
+    assert.match(first.reason, /ramenée/);
+    assert.equal(route.stops[1].arriveMin, 11 * 60);
+    assert.equal(route.stops[1].minutesOnSite, 120);
+    assert.equal(result.unassigned.length, 0);
+  });
+
+  it("sans ajustement (ancien comportement), le deuxième rendez-vous sortait du plan", () => {
+    const calls = [booked("R1", "09:30", 45.5), booked("R2", "11:00", 45.502)];
+    const result = solve(calls, [tech("1")], { horizonDays: 1, bookedGapFloor: null });
+    assert.equal(result.days[0].routes.find((item) => item.techId === "1")?.stops.length, 1);
+    assert.match(result.unassigned[0]?.reason ?? "", /Rendez-vous planifié incompatible/);
+  });
+
+  it("ne descend jamais sous le plancher de durée : écart trop court, rien n'est raccourci", () => {
+    const calls = [booked("R1", "10:00", 45.5), booked("R2", "10:40", 45.502)];
+    const result = solve(calls, [tech("1")], { horizonDays: 1 });
+    const route = result.days[0].routes.find((item) => item.techId === "1");
+    assert.ok(route);
+    assert.equal(route.stops[0].minutesOnSite, 120);
+    assert.equal(route.stops.length, 1);
+  });
+
+  it("ne fait jamais partir plus tôt que 8 h pour ajouter des appels avant un rendez-vous", () => {
+    // Rendez-vous à 10 h 30 à Montréal : il n'impose pas de départ avant 8 h.
+    // L'ancienne version partait vers 6 h pour faire des appels dès 7 h 20.
+    const free = Array.from({ length: 8 }, (_, index) =>
+      call({ id: `F${index}`, ville: "Montréal", lat: 45.5 + index * 0.004, lng: -73.57 }),
+    );
+    const result = solve([booked("R1", "10:30", 45.5), ...free], [tech("1")], { horizonDays: 1 });
+    const route = result.days[0].routes.find((item) => item.techId === "1");
+    assert.ok(route);
+    assert.ok(route.departMin >= 8 * 60, `départ ${route.departMin}`);
+    for (const stop of route.stops) assert.ok(stop.arriveMin >= 8 * 60, `${stop.appel.id} à ${stop.arriveMin}`);
+    assert.equal(route.stops.find((stop) => stop.appel.id === "R1")?.arriveMin, 10 * 60 + 30);
+  });
+});

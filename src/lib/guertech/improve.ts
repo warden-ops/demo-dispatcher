@@ -34,6 +34,8 @@ export type LnsContext = {
   routeCost: (route: LnsRoute, stops: number[], driveMin: number) => number;
   floor: number;
   floorPenalty: number;
+  /** Terme carré : un appel manquant coûte plus cher sur une journée déjà basse. */
+  floorPenaltyQuad?: number;
   /** Journée imposée par des rendez-vous (hors plancher). */
   floorExempt: (route: LnsRoute) => boolean;
   /** Appels candidats : non placés, ni éloignés, ni hors horizon. */
@@ -74,7 +76,7 @@ export function improveRoutes(ctx: LnsContext): LnsStats {
     let value = 0;
     for (const id of stops) value += ctx.value(id, route.day);
     const missing = ctx.floorExempt(route) ? 0 : Math.max(0, ctx.floor - stops.length);
-    return value - ctx.routeCost(route, stops, driveMin) - missing * ctx.floorPenalty;
+    return value - ctx.routeCost(route, stops, driveMin) - missing * ctx.floorPenalty - missing * missing * (ctx.floorPenaltyQuad ?? 0);
   };
 
   const objective = () => routes.reduce((sum, route) => sum + routeObjective(route), 0);
