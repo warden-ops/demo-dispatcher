@@ -25,6 +25,9 @@ const FLOOR_PENALTY_QUAD = 2000;
 const PREVENTIF_VALUE = 1000;
 const REACTIF_VALUE = 3000;
 const SLA_BONUS = 8000;
+/** Durée de la recherche d'amélioration (ms). Le temps limite, pas le nombre d'itérations. */
+export const IMPROVE_MS = 8000;
+const IMPROVE_ITERATIONS = 60000;
 /** Durée minimale gardée quand deux rendez-vous fixes sont rapprochés (min). */
 export const BOOKED_GAP_FLOOR = { reactif: 60, preventif: 30 };
 
@@ -988,9 +991,9 @@ export function solveVrp(input: SolveInput): SolveResult {
     pmCount,
     minutes: (from, to) => at(matrix.minutes, size, from, to),
     fromStart: (route, call) => at(matrix.minutes, size, startNode(route.tech), call),
-    maxIterations: input.improveIterations ?? 20000,
+    maxIterations: input.improveIterations ?? IMPROVE_ITERATIONS,
     seed: input.improveSeed,
-    deadline: Date.now() + (input.improveMs ?? 4000),
+    deadline: Date.now() + (input.improveMs ?? IMPROVE_MS),
   });
   twoOpt();
 

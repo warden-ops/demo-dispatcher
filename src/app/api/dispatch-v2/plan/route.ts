@@ -5,6 +5,8 @@ import type { Appel, Tech } from "@/lib/guertech/types";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+// La recherche dure jusqu'à 8 s (vrp.ts, IMPROVE_MS) : on garde une marge large.
+export const maxDuration = 60;
 
 function asNumber(value: unknown, fallback: number): number {
   const parsed = Number(value);
