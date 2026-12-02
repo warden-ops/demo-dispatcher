@@ -52,6 +52,11 @@ export async function planDispatch(input: {
     improveSeed?: number;
     floorPerTechDay?: number;
     workday?: { start: number; end: number };
+    bookedGapFloor?: { reactif: number; preventif: number } | null;
+    floorPenalty?: number;
+    floorPenaltyQuad?: number;
+    reactifValue?: number;
+    slaBonus?: number;
     /** Analyse de sensibilité seulement : multiplie les temps de route. Jamais exposé à l'interface. */
     driveScale?: number;
   };

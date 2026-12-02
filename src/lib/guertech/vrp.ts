@@ -21,8 +21,12 @@ const LOAD_WEIGHT = 0.25;
 /** Plancher visé d'appels par technicien et par jour. */
 export const FLOOR_PER_TECH_DAY = 5;
 const FLOOR_PENALTY = 400;
+const FLOOR_PENALTY_QUAD = 2000;
 const PREVENTIF_VALUE = 1000;
 const REACTIF_VALUE = 3000;
+const SLA_BONUS = 8000;
+/** Durée minimale gardée quand deux rendez-vous fixes sont rapprochés (min). */
+export const BOOKED_GAP_FLOOR = { reactif: 60, preventif: 30 };
 
 export type PlannedStop = {
   appel: Appel;
@@ -102,6 +106,17 @@ export type SolveInput = {
   improveIterations?: number;
   /** Graine de la recherche (résultat reproductible). */
   improveSeed?: number;
+  /**
+   * Rendez-vous fixes rapprochés d'un même technicien : la durée sur place du
+   * premier est ramenée à l'écart réservé jusqu'au suivant (trajet déduit),
+   * sans descendre sous ce plancher. null : durées normales (ancien comportement).
+   */
+  bookedGapFloor?: { reactif: number; preventif: number } | null;
+  floorPenalty?: number;
+  floorPenaltyQuad?: number;
+  reactifValue?: number;
+  /** Valeur ajoutée à un réactif encore dans son délai SLA (le plancher ne doit jamais le faire sauter). */
+  slaBonus?: number;
 };
 
 type MutableRoute = {
@@ -305,6 +320,40 @@ export function solveVrp(input: SolveInput): SolveResult {
     if (!fits) remote[call] = 1;
   }
 
+  // Rendez-vous fixes rapprochés : le répartiteur a déjà réservé l'heure du
+  // suivant. Sans ajustement, la durée par défaut (120 min pour un réactif)
+  // rend le rendez-vous suivant impossible et il sort du plan.
+  const bookedFit = new Uint8Array(callCount);
+  const gapFloor =
+    input.bookedGapFloor === undefined ? BOOKED_GAP_FLOOR : input.bookedGapFloor;
+  if (gapFloor) {
+    const groups = new Map<string, number[]>();
+    for (let index = 0; index < callCount; index += 1) {
+      if (pinKind[index] !== "hard" || !isPinned[index] || heureMin[index] <= 0) continue;
+      const tech = techById.get(calls[index].techId);
+      if (tech == null) continue;
+      const key = `${tech}:${pinDay[index]}`;
+      const group = groups.get(key);
+      if (group) group.push(index);
+      else groups.set(key, [index]);
+    }
+    for (const group of groups.values()) {
+      group.sort((a, b) => heureMin[a] - heureMin[b]);
+      for (let k = 0; k + 1 < group.length; k += 1) {
+        const current = group[k];
+        const next = group[k + 1];
+        const room = Math.floor(
+          heureMin[next] - heureMin[current] - at(matrix.minutes, size, current, next),
+        );
+        const floor = calls[current].type === "reactif" ? gapFloor.reactif : gapFloor.preventif;
+        if (room < service[current] && room >= floor) {
+          service[current] = room;
+          bookedFit[current] = 1;
+        }
+      }
+    }
+  }
+
   const timedPin = (id: number) => isPinned[id] === 1 && heureMin[id] > 0;
 
   const simulate = (
@@ -360,9 +409,9 @@ export function solveVrp(input: SolveInput): SolveResult {
 
   // Limite de la journée : 8 h à 17 h, ou plus si des rendez-vous fixes
   // (à eux seuls) l'imposent déjà.
-  const boundCache = new Map<string, { finish: number; span: number }>();
+  const boundCache = new Map<string, { finish: number; span: number; depart: number }>();
   const workBound = (stops: number[], tech: number) => {
-    const normal = { finish: dayEnd[tech], span: dayEnd[tech] - dayStart[tech] };
+    const normal = { finish: dayEnd[tech], span: dayEnd[tech] - dayStart[tech], depart: dayStart[tech] };
     const pins = stops.filter((id) => timedPin(id));
     if (pins.length === 0) return normal;
     const key = `${tech}:${pins.join(",")}`;
@@ -376,6 +425,7 @@ export function solveVrp(input: SolveInput): SolveResult {
       ? {
           finish: Math.max(normal.finish, forced.finish),
           span: Math.max(normal.span, forced.finish - forced.depart),
+          depart: Math.min(normal.depart, forced.depart),
         }
       : normal;
     boundCache.set(key, bound);
@@ -402,6 +452,9 @@ export function solveVrp(input: SolveInput): SolveResult {
       const bound = workBound(stops, tech);
       if (simulated.finish > bound.finish + 0.01) return null;
       if (simulated.finish - simulated.depart > bound.span + 0.01) return null;
+      // Pas de départ plus tôt que ce que les rendez-vous fixes imposent déjà :
+      // un appel ajouté avant 8 h n'est jamais proposé.
+      if (simulated.depart < bound.depart - 0.01) return null;
     }
     return simulated;
   };
@@ -916,7 +969,9 @@ export function solveVrp(input: SolveInput): SolveResult {
     isPreventif: isPreventifFree,
     value: (call, day) =>
       calls[call].type === "reactif"
-        ? REACTIF_VALUE - (overdue[call] ? day * 150 : day * 3)
+        ? (input.reactifValue ?? REACTIF_VALUE) +
+          (!overdue[call] && deadlineDay[call] < days.length - 1 ? input.slaBonus ?? SLA_BONUS : 0) -
+          (overdue[call] ? day * 150 : day * 3)
         : PREVENTIF_VALUE - day * 3,
     routeCost: (route, stops, driveMin) => {
       let zone = 0;
@@ -924,7 +979,8 @@ export function solveVrp(input: SolveInput): SolveResult {
       return driveMin + zone + jumpPenalty(stops);
     },
     floor: floorTarget,
-    floorPenalty: FLOOR_PENALTY,
+    floorPenalty: input.floorPenalty ?? FLOOR_PENALTY,
+    floorPenaltyQuad: input.floorPenaltyQuad ?? FLOOR_PENALTY_QUAD,
     floorExempt: (route) => exempt[routeIndex.get(route as MutableRoute) ?? 0] === 1,
     pool,
     placed,
@@ -1016,7 +1072,7 @@ export function solveVrp(input: SolveInput): SolveResult {
       } else if (appel.planifie && appel.heure) {
         reason = `Rendez-vous planifié à ${appel.heure} (${days[pinDay[id]] ?? days[0]}).`;
       } else if (appel.planifie) {
-        reason = "Rendez-vous sans heure : placé dans la fenêtre 8 h–17 h.";
+        reason = "Rendez-vous sans heure : placé dans la fenêtre de 8 h à 17 h.";
       } else if (index > 0 && dist < 0.3) {
         reason = "Même adresse qu'un arrêt déjà sur la tournée.";
       } else if (appel.type === "reactif") {
@@ -1032,6 +1088,9 @@ export function solveVrp(input: SolveInput): SolveResult {
       const home = nearestAnchor(profile, appel);
       if (home && home.beyondKm <= 0 && pinKind[id] !== "replan") {
         reason = `${reason} Secteur habituel du technicien (${home.anchor.label}).`;
+      }
+      if (bookedFit[id]) {
+        reason = `${reason} Durée sur place ramenée à ${service[id]} min : le rendez-vous suivant est déjà réservé.`;
       }
       stops.push({
         appel: { ...appel, techId: techs[route.tech].id },
