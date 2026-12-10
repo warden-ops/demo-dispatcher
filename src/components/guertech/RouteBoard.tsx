@@ -64,6 +64,8 @@ type RouteBoardProps = {
   remoteTrips?: RemoteTrip[];
   planSummary?: string;
   planWarning?: string;
+  /** Temps de route estimés faute de service de routage : bien visible. */
+  travelWarning?: string;
 };
 
 export function RouteBoard({
@@ -89,6 +91,7 @@ export function RouteBoard({
   remoteTrips = [],
   planSummary,
   planWarning,
+  travelWarning,
 }: RouteBoardProps) {
   const withWork = routes.filter((route) => route.stops.length > 0);
   const [techId, setTechId] = useState(routes[0]?.tech.id ?? "");
@@ -284,6 +287,14 @@ export function RouteBoard({
           ))}
         </div>
       ) : null}
+      {travelWarning ? (
+        <p className="gt-travel-alert" role="alert">
+          <strong>Attention : {travelWarning}.</strong>{" "}
+          {travelWarning.startsWith("Temps estimés")
+            ? "Les temps de trajet de ce plan sont des estimations à vol d'oiseau, moins fiables que les routes réelles. Générez de nouveau la suggestion quand le service de routage répond."
+            : "Ces trajets utilisent une estimation à vol d'oiseau."}
+        </p>
+      ) : null}
       {planWarning ? (
         <p className="gt-travel-warning" role="status">
           {planWarning}
@@ -316,8 +327,7 @@ export function RouteBoard({
             <p className="gt-share-hint">{emptyHint}</p>
           ) : (
             <p className="gt-share-hint">
-              Horaires côte à côte. Les bandes hachurées sont les trajets Google
-              Maps. Suggestions en pointillés : cliquez{" "}
+              Horaires côte à côte. Les bandes hachurées sont les trajets. Suggestions en pointillés : cliquez{" "}
               <strong>Accepter</strong> pour les ajouter.
             </p>
           )}

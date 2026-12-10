@@ -1076,7 +1076,11 @@ function Workspace() {
             ? plan.stats.travelWarning
             : plan.stats.travelSource === "haversine"
               ? "temps estimés"
-              : "temps Google";
+              : plan.stats.travelSource === "osrm"
+                ? "temps de route OSRM"
+                : plan.stats.travelSource === "google"
+                  ? "temps Google"
+                  : "temps de route mixtes";
           const prefix = options?.toastPrefix ? `${options.toastPrefix} — ` : "";
           setToast(
             `${prefix}${plan.stats.served} arrêts sur ${plan.days.length} jour(s), ${formatHoursFr(plan.stats.driveMin)} de route (${travelLabel}). ${plan.stats.remoteCalls} appel(s) en voyage dédié.`,
@@ -1087,7 +1091,13 @@ function Workspace() {
               block: "start",
             });
           });
-          if (selected && selected.routes.some((route) => route.stops.length > 0)) {
+          // L'enrichissement Google (trafic, tracé) n'a de sens que si Google
+          // répond. Avec OSRM ou l'estimation, les temps du plan suffisent.
+          if (
+            plan.stats.travelSource === "google" &&
+            selected &&
+            selected.routes.some((route) => route.stops.length > 0)
+          ) {
             void enrichPlanDay(selected.date, selected.routes);
           }
           return;
@@ -1341,7 +1351,13 @@ function Workspace() {
                       planStats.floor && planStats.floor.techDays > 0
                         ? `${(planStats.served / planStats.floor.techDays).toFixed(1).replace(".", ",")} appels par technicien et par jour (plancher visé : ${planStats.floor.target}, ${planStats.floor.techDays - planStats.floor.underFloor.length} journées sur ${planStats.floor.techDays} l'atteignent)`
                         : "",
-                      `${formatHoursFr(planStats.driveMin)} de route`,
+                      `${formatHoursFr(planStats.driveMin)} de route${
+                        planStats.travelSource === "osrm"
+                          ? " (OSRM, routes OpenStreetMap)"
+                          : planStats.travelSource === "haversine"
+                            ? " (estimée)"
+                            : ""
+                      }`,
                       `${planStats.remoteCalls} appel(s) en voyage dédié`,
                       planStats.bookedOvertimeRoutes
                         ? `${planStats.bookedOvertimeRoutes} journée(s) dépassent 17 h à cause de rendez-vous fixes déjà pris`
@@ -1351,9 +1367,9 @@ function Workspace() {
                       .join(" · ")
                   : undefined
               }
+              travelWarning={planStats?.travelWarning}
               planWarning={
                 [
-                  planStats?.travelWarning,
                   planStats?.excludedTechs?.length
                     ? `Hors route (atelier ou compte en double) : ${planStats.excludedTechs
                         .map((tech) => tech.name.split(" · ")[0])
