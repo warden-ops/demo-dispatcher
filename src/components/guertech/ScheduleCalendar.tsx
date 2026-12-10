@@ -3,6 +3,13 @@
 import { useMemo } from "react";
 import { parseMinutes } from "@/lib/guertech/assign";
 import type { PreventifSuggestion } from "@/lib/guertech/suggestions";
+import {
+  shortTitle,
+  splitMachines,
+  stopTooltip,
+  typeLabel,
+  workSummary,
+} from "@/lib/guertech/stop-preview";
 import { formatClock } from "@/lib/guertech/suggestions";
 import type { DayStop, TechRoute } from "@/lib/guertech/types";
 
@@ -45,6 +52,8 @@ type ScheduleCalendarProps = {
   acceptingId?: string | null;
   onRemoveStop?: (techId: string, appelId: string) => void;
   removingId?: string | null;
+  selectedStopId?: string;
+  onSelectStop?: (techId: string, appelId: string) => void;
 };
 
 const DAY_START = 7 * 60;
@@ -176,6 +185,8 @@ export function ScheduleCalendar({
   acceptingId = null,
   onRemoveStop,
   removingId = null,
+  selectedStopId,
+  onSelectStop,
 }: ScheduleCalendarProps) {
   const columns = routes;
 
@@ -356,42 +367,62 @@ export function ScheduleCalendar({
                       );
                     }
 
+                    const appel = item.stop.appel;
+                    const machines = splitMachines(appel.equipementDetail);
                     return (
                       <div
                         key={item.key}
-                        className={`gt-cal-event ${item.stop.appel.type}${
+                        role="button"
+                        tabIndex={0}
+                        className={`gt-cal-event ${appel.type}${
                           item.stop.pinned ? " pinned" : ""
-                        }`}
+                        }${selectedStopId === appel.id ? " selected" : ""}`}
                         style={{
                           top: `${topPct(item.startMin)}%`,
                           height: `${Math.max(5.5, heightPct(item.startMin, item.endMin))}%`,
                         }}
-                        title={`${item.arriveLabel}–${item.leaveLabel} · ${item.stop.appel.magasin}${item.stop.reason ? ` · ${item.stop.reason}` : ""}`}
+                        title={`${stopTooltip(appel, `${item.arriveLabel} à ${item.leaveLabel}`)}${item.stop.reason ? `\n${item.stop.reason}` : ""}`}
+                        onClick={() => onSelectStop?.(route.tech.id, appel.id)}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter" || event.key === " ") {
+                            event.preventDefault();
+                            onSelectStop?.(route.tech.id, appel.id);
+                          }
+                        }}
                       >
                         <button
                           type="button"
                           className="gt-cal-remove"
                           title="Retirer de l'horaire"
-                          aria-label={`Retirer ${item.stop.appel.magasin}`}
-                          disabled={removingId === item.stop.appel.id}
+                          aria-label={`Retirer ${appel.magasin}`}
+                          disabled={removingId === appel.id}
                           onClick={(event) => {
                             event.stopPropagation();
-                            onRemoveStop?.(route.tech.id, item.stop.appel.id);
+                            onRemoveStop?.(route.tech.id, appel.id);
                           }}
                         >
                           ×
                         </button>
                         <span className="gt-cal-event-time">
+                          <span className={`gt-cal-type ${appel.type}`}>
+                            {typeLabel(appel.type).short}
+                          </span>{" "}
                           {item.arriveLabel}–{item.leaveLabel}
                           {item.stop.pinned ? " · planifié" : ""}
                         </span>
                         <span className="gt-cal-event-title">
-                          {item.index + 1}. {item.stop.appel.magasin}
+                          {item.index + 1}. {shortTitle(appel.magasin)}
                         </span>
-                        <span className="gt-cal-event-meta">
-                          {item.stop.reason ||
-                            `${item.stop.appel.type === "preventif" ? "Préventif" : "Réactif"} · ${item.stop.minutesOnSite} min sur place`}
+                        <span className="gt-cal-event-meta gt-cal-machine">
+                          {machines.length > 0
+                            ? `${machines[0]}${machines.length > 1 ? ` (+${machines.length - 1})` : ""}`
+                            : "Machine non précisée"}
                         </span>
+                        {appel.details ? (
+                          <span className="gt-cal-event-meta gt-cal-work">
+                            {workSummary(appel.details, 90)}
+                          </span>
+                        ) : null}
                       </div>
                     );
                   })}

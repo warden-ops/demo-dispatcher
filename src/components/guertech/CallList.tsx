@@ -1,6 +1,7 @@
 "use client";
 
 import { isReactifOverdue, TIME_SLOTS } from "@/lib/guertech/constants";
+import { oneLineAddress, typeLabel } from "@/lib/guertech/stop-preview";
 import type { Appel, CallType, Tech } from "@/lib/guertech/types";
 
 type CallListProps = {
@@ -17,14 +18,7 @@ type CallListProps = {
   onCalendarIds?: Set<string>;
 };
 
-/** Adresse NetSuite sur une ligne, sans « Canada » final. */
-export function oneLineAddress(value: string): string {
-  return value
-    .split(/\r?\n/)
-    .map((part) => part.trim())
-    .filter((part) => part && !/^canada$/i.test(part))
-    .join(", ");
-}
+export { oneLineAddress };
 
 function CallCard({
   appel,
@@ -52,7 +46,7 @@ function CallCard({
       <div className="gt-call-body">
         <div className="gt-call-tags">
           <span className={`gt-tag ${appel.type}`}>
-            {appel.type === "preventif" ? "Préventif" : "Réactif"}
+            {typeLabel(appel.type).long}
           </span>
           {overdue ? (
             <span className="gt-tag overdue">Délai dépassé</span>

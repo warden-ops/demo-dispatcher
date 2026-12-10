@@ -3,16 +3,43 @@
 import { useState } from "react";
 import { RouteMap } from "@/components/RouteMap";
 import { ScheduleCalendar } from "@/components/guertech/ScheduleCalendar";
+import { StopDetail } from "@/components/guertech/StopDetail";
+import { StopsMap } from "@/components/guertech/StopsMap";
 import { formatHoursFr, formatKmFr } from "@/lib/guertech/calendar";
 import { DRUMMONDVILLE_CENTER } from "@/lib/guertech/constants";
 import { ROAD_WINDOW } from "@/lib/guertech/optimize";
 import type { OvertimeWarning } from "@/lib/guertech/optimize";
 import type { PreventifSuggestion } from "@/lib/guertech/suggestions";
-import type { RemoteTrip, TechRoute, Unassigned } from "@/lib/guertech/types";
+import {
+  mapPoints,
+  oneLineAddress,
+  shortTitle,
+  stopsDirectionsUrl,
+  typeLabel,
+} from "@/lib/guertech/stop-preview";
+import type {
+  DayStop,
+  RemoteTrip,
+  TechRoute,
+  Unassigned,
+} from "@/lib/guertech/types";
 import {
   buildGoogleMapsRouteUrl,
   buildRouteShareText,
 } from "@/lib/maps-link";
+
+function clockLabel(minutes: number | undefined): string {
+  if (minutes == null || !Number.isFinite(minutes)) return "";
+  const total = Math.max(0, Math.round(minutes));
+  return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
+}
+
+function stopTimeLabel(stop: DayStop): string {
+  const from = clockLabel(stop.arriveMin);
+  const to = clockLabel(stop.leaveMin);
+  if (from && to) return `${from} à ${to}`;
+  return stop.appel.heure || "";
+}
 
 type RouteBoardProps = {
   routes: TechRoute[];
@@ -65,7 +92,13 @@ export function RouteBoard({
 }: RouteBoardProps) {
   const withWork = routes.filter((route) => route.stops.length > 0);
   const [techId, setTechId] = useState(routes[0]?.tech.id ?? "");
-  const [view, setView] = useState<"calendar" | "list">("calendar");
+  const [view, setView] = useState<"calendar" | "overview" | "list">(
+    "calendar",
+  );
+  const [selected, setSelected] = useState<{
+    techId: string;
+    appelId: string;
+  } | null>(null);
   const current =
     routes.find((route) => route.tech.id === techId) ??
     withWork[0] ??
@@ -76,10 +109,32 @@ export function RouteBoard({
 
   const mapsUrl = current?.google
     ? buildGoogleMapsRouteUrl(current.google)
-    : "";
+    : current
+      ? stopsDirectionsUrl(
+          current.tech.start,
+          current.tech.end || current.tech.start,
+          current.stops,
+        )
+      : "";
+  const selectedStop = selected
+    ? routes
+        .find((route) => route.tech.id === selected.techId)
+        ?.stops.find((stop) => stop.appel.id === selected.appelId)
+    : undefined;
+  const selectedTech = selected
+    ? routes.find((route) => route.tech.id === selected.techId)?.tech
+    : undefined;
   const shareText = current?.google
     ? buildRouteShareText(current.google, current.tech.name)
-    : "";
+    : current
+      ? [
+          `Tournée ${current.tech.name}`,
+          ...current.stops.map(
+            (stop, index) =>
+              `${index + 1}. ${typeLabel(stop.appel.type).short} · ${shortTitle(stop.appel.magasin)} · ${oneLineAddress(stop.appel.adresse)}`,
+          ),
+        ].join("\n")
+      : "";
 
   if (!current) {
     return (
@@ -142,6 +197,13 @@ export function RouteBoard({
               onClick={() => setView("calendar")}
             >
               Calendrier
+            </button>
+            <button
+              type="button"
+              className={view === "overview" ? "on" : ""}
+              onClick={() => setView("overview")}
+            >
+              Aperçu
             </button>
             <button
               type="button"
@@ -271,11 +333,41 @@ export function RouteBoard({
             acceptingId={acceptingId}
             onRemoveStop={onRemoveStop}
             removingId={removingId}
+            selectedStopId={selected?.appelId}
+            onSelectStop={(techIdValue, appelId) => {
+              setTechId(techIdValue);
+              setSelected({ techId: techIdValue, appelId });
+            }}
           />
+          {selectedStop && selectedTech ? (
+            <div className="gt-stop-panel" aria-live="polite">
+              <div className="gt-stop-panel-head">
+                <strong>
+                  {selectedTech.name.split(" · ")[0]} · {shortTitle(selectedStop.appel.magasin)}
+                </strong>
+                <button
+                  type="button"
+                  className="gt-btn-ghost"
+                  onClick={() => setSelected(null)}
+                >
+                  Fermer
+                </button>
+              </div>
+              <StopDetail
+                appel={selectedStop.appel}
+                timeLabel={stopTimeLabel(selectedStop)}
+              />
+            </div>
+          ) : (
+            <p className="gt-share-hint">
+              Cliquez sur un arrêt pour voir les travaux à faire, la machine et
+              l&apos;adresse. L&apos;onglet Aperçu les montre tous.
+            </p>
+          )}
           {withWork.length > 0 ? (
             <div className="gt-share" style={{ marginTop: "0.85rem" }}>
               <strong style={{ alignSelf: "center" }}>{current.tech.name}</strong>
-              {current.google ? (
+              {current.stops.length > 0 ? (
                 <>
                   <a
                     className="gt-btn"
@@ -304,6 +396,53 @@ export function RouteBoard({
             </div>
           ) : null}
         </>
+      ) : view === "overview" ? (
+        withWork.length === 0 ? (
+          <p className="gt-section-empty">
+            Aucun arrêt encore. Générez les routes pour remplir l&apos;aperçu.
+          </p>
+        ) : (
+          <div className="gt-overview">
+            <p className="gt-share-hint">
+              Tous les arrêts de la journée, par technicien : type (PM ou
+              Appel), travaux à faire, machine et adresse, tels que dans
+              NetSuite.
+            </p>
+            {withWork.map((route) => (
+              <section key={route.tech.id} className="gt-overview-tech">
+                <h3>
+                  {route.tech.name.split(" · ")[0]}
+                  <span>
+                    {route.stops.length} arrêt{route.stops.length > 1 ? "s" : ""}
+                    {" · "}
+                    {route.stops.filter((s) => s.appel.type === "preventif").length} PM
+                    {" · "}
+                    {route.stops.filter((s) => s.appel.type === "reactif").length} appel(s)
+                  </span>
+                </h3>
+                <ol>
+                  {route.stops.map((stop, index) => (
+                    <li
+                      key={stop.appel.id}
+                      className={`gt-overview-stop ${stop.appel.type}`}
+                    >
+                      <span className="badge">{index + 1}</span>
+                      <div>
+                        <p className="gt-overview-title">
+                          {shortTitle(stop.appel.magasin)}
+                        </p>
+                        <StopDetail
+                          appel={stop.appel}
+                          timeLabel={stopTimeLabel(stop)}
+                        />
+                      </div>
+                    </li>
+                  ))}
+                </ol>
+              </section>
+            ))}
+          </div>
+        )
       ) : withWork.length === 0 ? (
         <p className="gt-section-empty">
           Aucun arrêt encore — générez les routes pour remplir la liste.
@@ -327,7 +466,7 @@ export function RouteBoard({
 
           {current.error ? <p className="gt-error">{current.error}</p> : null}
 
-          {current.google ? (
+          {current.stops.length > 0 ? (
             <div className="gt-share">
               <a
                 className="gt-btn"
@@ -359,28 +498,20 @@ export function RouteBoard({
                 <span className="badge">{index + 1}</span>
                 <div>
                   <p className="optimized-address">
-                    <a
-                      href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(stop.appel.adresse)}`}
-                      target="_blank"
-                      rel="noreferrer"
-                    >
-                      {stop.appel.magasin}
-                    </a>
+                    {shortTitle(stop.appel.magasin)}
                     {stop.pinned ? " · planifié" : ""}
                   </p>
-                  <p className="optimized-leg">
-                    <span className={`gt-tag ${stop.appel.type}`}>
-                      {stop.appel.type === "preventif"
-                        ? "Préventif"
-                        : "Réactif"}
-                    </span>
-                    {stop.appel.adresse}
-                    {stop.pinned ? ` · ${stop.appel.heure}` : ""}
-                    {stop.reason ? ` · ${stop.reason}` : ""}
-                    {current.google?.optimizedStopDetails[index]
-                      ? ` · ${current.google.optimizedStopDetails[index].arriveLabel}–${current.google.optimizedStopDetails[index].leaveLabel}`
-                      : ""}
-                  </p>
+                  <StopDetail
+                    appel={stop.appel}
+                    timeLabel={
+                      current.google?.optimizedStopDetails[index]
+                        ? `${current.google.optimizedStopDetails[index].arriveLabel} à ${current.google.optimizedStopDetails[index].leaveLabel}`
+                        : stopTimeLabel(stop)
+                    }
+                  />
+                  {stop.reason ? (
+                    <p className="optimized-leg">{stop.reason}</p>
+                  ) : null}
                   {current.google?.legs[index] ? (
                     <p className="optimized-leg">
                       Trajet vers cet arrêt :{" "}
@@ -398,10 +529,14 @@ export function RouteBoard({
             ))}
           </ol>
 
-          <RouteMap
-            result={current.google}
-            defaultCenter={DRUMMONDVILLE_CENTER}
-          />
+          {current.google ? (
+            <RouteMap
+              result={current.google}
+              defaultCenter={DRUMMONDVILLE_CENTER}
+            />
+          ) : (
+            <StopsMap {...mapPoints(current.stops)} />
+          )}
         </>
       )}
 
