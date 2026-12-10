@@ -72,7 +72,7 @@ export type TechRoute = {
   returnDriveMin?: number;
   returnDriveKm?: number;
   finishMin?: number;
-  travelSource?: "haversine" | "google" | "mixed";
+  travelSource?: "haversine" | "google" | "osrm" | "mixed";
   /** Libellé du retour en fin de journée (dépôt, domicile, adresse saisie). */
   returnLabel?: string;
 };
@@ -107,7 +107,7 @@ export type PlanStats = {
   remoteCalls: number;
   elapsedMs: number;
   travelMs: number;
-  travelSource: "haversine" | "google" | "mixed";
+  travelSource: "haversine" | "google" | "osrm" | "mixed";
   /** Présent quand Google a refusé (facturation, quota) et que le repli est utilisé. */
   travelWarning?: string;
   /** Techniciens présents mais retirés de la route (atelier, compte en double). */

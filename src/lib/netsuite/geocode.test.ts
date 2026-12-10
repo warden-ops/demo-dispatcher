@@ -119,3 +119,50 @@ describe("géocodage", () => {
     await rm(directory, { recursive: true, force: true });
   });
 });
+
+describe("géocodage sans Google", () => {
+  it("construit des requêtes Nominatim sans « Canada » ni numéro de local", async () => {
+    const { nominatimQueries } = await import("./geocode");
+    const queries = nominatimQueries("2207 Rue King Ouest #310\r\nSherbrooke QC J1J 2G2\r\nCanada");
+    assert.equal(queries[0], "2207 Rue King Ouest, Sherbrooke QC J1J 2G2");
+    assert.equal(queries[1], "2207 Rue King Ouest, Sherbrooke QC");
+  });
+
+  it("passe à Nominatim quand Google refuse et ne rappelle pas Google 10 min", async () => {
+    const urls: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      urls.push(url.host);
+      if (url.host === "maps.googleapis.com") {
+        return new Response(JSON.stringify({ status: "REQUEST_DENIED", results: [] }), { status: 200 });
+      }
+      return new Response(JSON.stringify([{ lat: "45.4036", lon: "-71.8929" }]), { status: 200 });
+    };
+    const env = {
+      GOOGLE_MAPS_SERVER_API_KEY: "test-key",
+      GEOCODE_NOMINATIM_URL: "https://nominatim.example.org",
+      GEOCODE_CACHE_DISABLE: "1",
+    };
+    const result = await geocodeAppels([appel("1", ADDRESS)], env, fetchImpl);
+    assert.equal(result[0]?.lat, 45.4036);
+    assert.equal(result[0]?.lng, -71.8929);
+    assert.deepEqual(urls, ["maps.googleapis.com", "nominatim.example.org"]);
+    urls.length = 0;
+    // Google reste bloqué : seulement Nominatim au prochain appel
+    await geocodeAppels([appel("2", "1 RUE DU TEST, SHERBROOKE QC J1H 1A1")], env, fetchImpl);
+    assert.deepEqual(urls, ["nominatim.example.org"]);
+  });
+
+  it("Nominatim seul, sans clé Google", async () => {
+    const fetchImpl: typeof fetch = async (input) => {
+      assert.equal(new URL(String(input)).host, "nominatim.example.org");
+      return new Response(JSON.stringify([{ lat: "45.4", lon: "-71.9" }]), { status: 200 });
+    };
+    const result = await geocodeAppels(
+      [appel("1", ADDRESS)],
+      { GEOCODE_NOMINATIM_URL: "https://nominatim.example.org", GEOCODE_CACHE_DISABLE: "1" },
+      fetchImpl,
+    );
+    assert.equal(result[0]?.lat, 45.4);
+  });
+});

@@ -3,6 +3,15 @@ import path from "node:path";
 import { distanceKm } from "./geo";
 import type { LatLng } from "./territory";
 import { readEnvValue, type EnvMap } from "../netsuite/config";
+import {
+  OSRM_UNAVAILABLE,
+  blockSize,
+  blocks,
+  fetchOsrmTable,
+  osrmConfig,
+  type OsrmCell,
+  type OsrmConfig,
+} from "./osrm";
 
 /**
  * Repli sans Google. Court trajet recalé le 2026-11-19 sur des trajets réels
@@ -50,7 +59,7 @@ export type TravelMatrix = {
   minutes: Float64Array;
   km: Float64Array;
   size: number;
-  source: "haversine" | "google" | "mixed";
+  source: "haversine" | "google" | "osrm" | "mixed";
   warning?: string;
 };
 
@@ -62,10 +71,14 @@ type Pair = { minutes: number; km: number; expiresAt: number };
 const memoryPairs = new Map<string, Pair>();
 let loadedPath = "";
 
+const OSRM_BLOCK_MS = 60 * 1000;
+let osrmBlockedUntil = 0;
+
 export function clearTravelCache(): void {
   memoryPairs.clear();
   loadedPath = "";
   googleBlockedUntil = 0;
+  osrmBlockedUntil = 0;
 }
 
 function googleIsBlocked(now: number): boolean {
@@ -273,6 +286,13 @@ function parseClusterKey(key: string): LatLng {
 
 const GOOGLE_BATCH = 25;
 
+type TravelOptions = {
+  env?: EnvMap;
+  fetchImpl?: typeof fetch;
+  budgetMs?: number;
+  now?: number;
+};
+
 /**
  * Matrice de temps. Le repli routier est posé tout de suite.
  * Avec une clé, Google est appelé par secteurs (lots de 25×25, dans la limite
@@ -280,14 +300,9 @@ const GOOGLE_BATCH = 25;
  * évite de redemander les mêmes paires. Le repli ne reste que là où Google
  * n'a pas répondu.
  */
-export async function buildTravelMatrix(
+async function buildGoogleMatrix(
   points: LatLng[],
-  options?: {
-    env?: EnvMap;
-    fetchImpl?: typeof fetch;
-    budgetMs?: number;
-    now?: number;
-  },
+  options?: TravelOptions,
 ): Promise<TravelMatrix> {
   const matrix = haversineMatrix(points);
   const env = options?.env ?? {};
@@ -454,4 +469,269 @@ export async function buildTravelMatrix(
     }
     throw error;
   }
+}
+
+function pointKey(point: LatLng): string {
+  return `${point.lat.toFixed(4)},${point.lng.toFixed(4)}`;
+}
+
+/** Minutes de conduite OSRM + stationnement, comme le repli routier. */
+function osrmMinutes(cell: OsrmCell): number {
+  if (cell.km < 0.05) return 0;
+  return Math.max(1, Math.round(cell.minutes + PARKING_MIN));
+}
+
+async function runPool<T>(
+  tasks: Array<() => Promise<T>>,
+  concurrency: number,
+  minGapMs: number,
+  deadline: number,
+): Promise<Array<T | undefined>> {
+  const results: Array<T | undefined> = new Array(tasks.length);
+  let next = 0;
+  let lastStart = 0;
+  const worker = async () => {
+    while (next < tasks.length) {
+      const index = next;
+      next += 1;
+      if (Date.now() >= deadline) return;
+      if (minGapMs > 0) {
+        const wait = lastStart + minGapMs - Date.now();
+        lastStart = Math.max(Date.now(), lastStart + minGapMs);
+        if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+        if (Date.now() >= deadline) return;
+      }
+      try {
+        results[index] = await tasks[index]();
+      } catch {
+        results[index] = undefined;
+      }
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.max(1, concurrency) }, () => worker()),
+  );
+  return results;
+}
+
+/**
+ * Matrice OSRM. Serveur auto-hébergé : matrice exacte entre tous les points
+ * distincts. Serveur public : secteurs de 3 km environ, mis en cache, avec le
+ * rapport OSRM / repli appliqué aux trajets du secteur (comme pour Google).
+ * Renvoie null si OSRM n'a répondu à rien.
+ */
+async function buildOsrmMatrix(
+  points: LatLng[],
+  config: OsrmConfig,
+  options: TravelOptions,
+): Promise<TravelMatrix | null> {
+  const now = options.now ?? Date.now();
+  const deadline = now + Math.max(config.budgetMs, options.budgetMs ?? 0);
+  const matrix = haversineMatrix(points);
+  const size = points.length;
+
+  // Points distincts (à 11 m près) : deux appels au même endroit = 0 minute.
+  const uniqueByKey = new Map<string, number>();
+  const unique: LatLng[] = [];
+  const members: number[][] = [];
+  points.forEach((point, index) => {
+    const key = pointKey(point);
+    let id = uniqueByKey.get(key);
+    if (id === undefined) {
+      id = unique.length;
+      uniqueByKey.set(key, id);
+      unique.push(point);
+      members.push([]);
+    }
+    members[id].push(index);
+  });
+  if (unique.length < 2) return null;
+
+  let osrmCells = 0;
+  let missingCells = 0;
+  let anyRequest = false;
+  const fetchImpl = options.fetchImpl;
+
+  const setCell = (a: number, b: number, cell: OsrmCell, scale?: { minutes: number; km: number }) => {
+    for (const origin of members[a]) {
+      for (const destination of members[b]) {
+        if (origin === destination) continue;
+        if (scale) {
+          const crow = distanceKm(points[origin], points[destination]) ?? 0;
+          matrix.minutes[origin * size + destination] = Math.max(
+            1,
+            Math.round(travelMinutesFromKm(crow) * scale.minutes),
+          );
+          matrix.km[origin * size + destination] =
+            Math.round(roadKm(crow) * scale.km * 10) / 10;
+        } else {
+          matrix.minutes[origin * size + destination] = osrmMinutes(cell);
+          matrix.km[origin * size + destination] = Math.round(cell.km * 10) / 10;
+        }
+      }
+    }
+  };
+
+  if (!config.publicServer) {
+    // Matrice exacte par blocs.
+    const bs = blockSize(config.maxCoords);
+    const groups = blocks(unique.length, bs);
+    const tasks: Array<() => Promise<void>> = [];
+    for (const rows of groups) {
+      for (const columns of groups) {
+        tasks.push(async () => {
+          anyRequest = true;
+          const table = await fetchOsrmTable({
+            config,
+            sources: rows.map((i) => unique[i]),
+            destinations: columns.map((i) => unique[i]),
+            fetchImpl,
+          });
+          rows.forEach((a, r) => {
+            columns.forEach((b, c) => {
+              if (a === b) return;
+              const cell = table[r][c];
+              if (!cell) {
+                missingCells += 1;
+                return;
+              }
+              osrmCells += 1;
+              setCell(a, b, cell);
+            });
+          });
+        });
+      }
+    }
+    await runPool(tasks, config.concurrency, config.minGapMs, deadline);
+    const total = unique.length * (unique.length - 1);
+    missingCells = Math.max(missingCells, total - osrmCells);
+  } else {
+    // Serveur public : secteurs de 0,03 degré, représentés par un vrai point.
+    await ensureDisk(options.env ?? {}, now);
+    const clusters = new Map<string, number[]>();
+    unique.forEach((point, id) => {
+      const key = `${Math.round(point.lat / 0.03)},${Math.round(point.lng / 0.03)}`;
+      const list = clusters.get(key) ?? [];
+      list.push(id);
+      clusters.set(key, list);
+    });
+    const groupsList = [...clusters.values()];
+    const reps = groupsList.map((ids) => {
+      const meanLat = ids.reduce((sum, id) => sum + unique[id].lat, 0) / ids.length;
+      const meanLng = ids.reduce((sum, id) => sum + unique[id].lng, 0) / ids.length;
+      let best = ids[0];
+      let bestD = Infinity;
+      for (const id of ids) {
+        const d = (unique[id].lat - meanLat) ** 2 + (unique[id].lng - meanLng) ** 2;
+        if (d < bestD) {
+          bestD = d;
+          best = id;
+        }
+      }
+      return best;
+    });
+    const repPoints = reps.map((id) => unique[id]);
+    const bs = blockSize(config.maxCoords);
+    const idxBlocks = blocks(repPoints.length, bs);
+    const tasks: Array<() => Promise<void>> = [];
+    for (const rows of idxBlocks) {
+      for (const columns of idxBlocks) {
+        let need = false;
+        for (const a of rows) {
+          for (const b of columns) {
+            if (a !== b && !recall(repPoints[a], repPoints[b], now)) need = true;
+          }
+        }
+        if (!need) continue;
+        tasks.push(async () => {
+          anyRequest = true;
+          const table = await fetchOsrmTable({
+            config,
+            sources: rows.map((i) => repPoints[i]),
+            destinations: columns.map((i) => repPoints[i]),
+            fetchImpl,
+          });
+          rows.forEach((a, r) => {
+            columns.forEach((b, c) => {
+              if (a === b) return;
+              const cell = table[r][c];
+              if (cell) {
+                remember(repPoints[a], repPoints[b], osrmMinutes(cell), Math.round(cell.km * 10) / 10, now);
+              }
+            });
+          });
+        });
+      }
+    }
+    await runPool(tasks, config.concurrency, config.minGapMs, deadline);
+    for (let a = 0; a < groupsList.length; a += 1) {
+      for (let b = 0; b < groupsList.length; b += 1) {
+        if (a === b) continue;
+        const hit = recall(repPoints[a], repPoints[b], now);
+        const crow = distanceKm(repPoints[a], repPoints[b]) ?? 0;
+        const baseMin = travelMinutesFromKm(crow);
+        const baseKm = roadKm(crow);
+        if (!hit || baseMin <= 0 || baseKm <= 0) {
+          missingCells += groupsList[a].length * groupsList[b].length;
+          continue;
+        }
+        const scale = {
+          minutes: Math.min(1.85, Math.max(0.6, hit.minutes / baseMin)),
+          km: Math.min(1.85, Math.max(0.75, hit.km / baseKm)),
+        };
+        for (const ia of groupsList[a]) {
+          for (const ib of groupsList[b]) {
+            osrmCells += 1;
+            setCell(ia, ib, hit, scale);
+          }
+        }
+      }
+    }
+    await persistDisk(options.env ?? {});
+  }
+
+  if (osrmCells === 0) {
+    if (anyRequest) osrmBlockedUntil = Date.now() + OSRM_BLOCK_MS;
+    return null;
+  }
+  if (missingCells > 0) {
+    matrix.source = "mixed";
+    matrix.warning = `${missingCells} trajet(s) sans réponse d'OSRM, temps estimés pour ceux-là`;
+  } else {
+    matrix.source = "osrm";
+  }
+  return matrix;
+}
+
+/**
+ * Temps de route. Ordre : OSRM (si OSRM_URL est défini), puis Google (si une
+ * clé existe et que Google répond), puis estimation à vol d'oiseau en dernier
+ * recours, avec un avertissement affiché à l'écran.
+ */
+export async function buildTravelMatrix(
+  points: LatLng[],
+  options?: TravelOptions,
+): Promise<TravelMatrix> {
+  const env = options?.env ?? {};
+  const config = osrmConfig(env);
+  if (!config || points.length < 2) return buildGoogleMatrix(points, options);
+
+  const now = options?.now ?? Date.now();
+  let warning = OSRM_UNAVAILABLE;
+  if (osrmBlockedUntil <= now) {
+    try {
+      const matrix = await buildOsrmMatrix(points, config, options ?? {});
+      if (matrix) return matrix;
+    } catch {
+      // OSRM ne répond pas : on passe à Google puis à l'estimation.
+    }
+  }
+  const fallback = await buildGoogleMatrix(points, options);
+  if (fallback.source === "haversine") {
+    warning = fallback.warning
+      ? `Temps estimés, OSRM et Google indisponibles`
+      : warning;
+    fallback.warning = warning;
+  }
+  return fallback;
 }

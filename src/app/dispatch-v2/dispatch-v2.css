@@ -1589,3 +1589,14 @@
     gap: 0.1rem;
   }
 }
+
+.gt-travel-alert {
+  margin: 0 0 0.75rem;
+  padding: 0.65rem 0.85rem;
+  border-radius: 10px;
+  border: 1px solid #9b2c2c;
+  background: #fdecec;
+  color: #7a2020;
+  font-size: 0.88rem;
+  line-height: 1.4;
+}
