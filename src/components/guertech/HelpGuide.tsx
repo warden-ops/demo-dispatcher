@@ -21,7 +21,7 @@ const STEPS = [
   },
   {
     title: "Fenêtre 8 h–17 h",
-    body: "Si une tournée dépasse 17 h : ignorer l’avertissement ou raccourcir automatiquement.",
+    body: "Le plan vise un retour avant 17 h. Un rendez-vous NetSuite trop tardif est avancé quand c'est possible ; sinon la carte indique l'heure de retour imposée.",
   },
   {
     title: "NetSuite",

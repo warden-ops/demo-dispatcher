@@ -23,8 +23,21 @@ export const FLOOR_PER_TECH_DAY = 5;
 const FLOOR_PENALTY = 400;
 const FLOOR_PENALTY_QUAD = 2000;
 const PREVENTIF_VALUE = 1000;
-const REACTIF_VALUE = 3000;
+/** Un réactif doit rester plus cher que le plancher de 5 appels. */
+const REACTIF_VALUE = 6000;
 const SLA_BONUS = 8000;
+/** Saut entre deux arrêts au-delà duquel on pénalise (min). */
+const JUMP_MIN = 20;
+const JUMP_PENALTY = 60;
+/** Deux arrêts à au plus 2 min l'un de l'autre : même site. */
+const SITE_NEAR_MIN = 2;
+const SITE_BONUS = 45;
+const SITE_SPLIT_PENALTY = 180;
+const SPREAD_WEIGHT = 1;
+/** Au-delà, un aller depuis le domicile est un trajet extrême hors secteur. */
+const FAR_ONE_WAY_MIN = 110;
+const FAR_CLOSER_GAP_MIN = 25;
+const FAR_PENALTY_PER_MIN = 6;
 /** Durée de la recherche d'amélioration (ms). Le temps limite, pas le nombre d'itérations. */
 export const IMPROVE_MS = 8000;
 const IMPROVE_ITERATIONS = 60000;
@@ -40,6 +53,10 @@ export type PlannedStop = {
   driveKm: number;
   arriveMin: number;
   leaveMin: number;
+  /** Heure NetSuite d'origine si le rendez-vous a été avancé. */
+  originalHeure?: string;
+  /** Avertissement si ce rendez-vous impose un retour après 17 h. */
+  overtimeWarning?: string;
 };
 
 export type PlannedRoute = {
@@ -53,6 +70,9 @@ export type PlannedRoute = {
   finishMin: number;
   /** Départ du dépôt. Avant 8 h seulement pour arriver à un rendez-vous fixe. */
   departMin: number;
+  /** Retour après 17 h imposé par un rendez-vous fixe NetSuite. */
+  bookedOvertime?: boolean;
+  overtimeWarning?: string;
 };
 
 export type SolveResult = {
@@ -268,10 +288,32 @@ export function solveVrp(input: SolveInput): SolveResult {
       }
     }
     const owner = techById.get(appel.techId);
-    if (pinKind[index] === "hard" && owner != null) locked[index] = owner;
-    else if (!input.moveAssigned && appel.techId && owner != null && pinKind[index] !== "replan") {
+    // Un rendez-vous fixe reste sur son technicien, sauf si le répartiteur
+    // a explicitement demandé de déplacer les tâches déjà attribuées.
+    if (pinKind[index] === "hard" && owner != null && !input.moveAssigned) {
+      locked[index] = owner;
+    } else if (!input.moveAssigned && appel.techId && owner != null && pinKind[index] !== "replan") {
       locked[index] = owner;
     }
+  }
+
+  // Filet de sécurité : deux tâches du même cas ne doivent jamais entrer
+  // toutes les deux dans le solveur (le mapping déduplique déjà).
+  const duplicate = new Uint8Array(callCount);
+  const seenCase = new Map<string, number>();
+  for (let index = 0; index < callCount; index += 1) {
+    const appel = calls[index];
+    const key = `${appel.netsuiteId}|${(appel.equipementDetail || appel.equipement || "").trim().toLowerCase()}`;
+    if (!appel.netsuiteId) continue;
+    const previous = seenCase.get(key);
+    if (previous == null) {
+      seenCase.set(key, index);
+      continue;
+    }
+    const keep = preferSolverTask(calls[previous], appel) === appel ? index : previous;
+    const drop = keep === index ? previous : index;
+    duplicate[drop] = 1;
+    seenCase.set(key, keep);
   }
 
   const skillOk = new Uint8Array(techCount * callCount);
@@ -303,10 +345,27 @@ export function solveVrp(input: SolveInput): SolveResult {
       }
     }
   }
+  const homeMinutes = (tech: number, call: number) =>
+    at(matrix.minutes, size, startNode(tech), call);
+
+  /** Un tech loin ne prend pas un appel si un collègue part nettement plus près. */
+  const closerTechExists = (tech: number, call: number): boolean => {
+    const mine = homeMinutes(tech, call);
+    if (mine <= FAR_ONE_WAY_MIN) return false;
+    for (let other = 0; other < techCount; other += 1) {
+      if (other === tech || pinOnly[other]) continue;
+      if (skillOk[other * callCount + call] !== 1) continue;
+      if (!zoneAllows(other, call)) continue;
+      if (homeMinutes(other, call) + FAR_CLOSER_GAP_MIN < mine) return true;
+    }
+    return false;
+  };
+
   const canTake = (tech: number, call: number): boolean =>
     skillOk[tech * callCount + call] === 1 &&
     zoneAllows(tech, call) &&
-    (pinOnly[tech] === 0 || locked[call] === tech);
+    (pinOnly[tech] === 0 || locked[call] === tech) &&
+    (locked[call] === tech || !closerTechExists(tech, call));
 
   const remote = new Uint8Array(callCount);
   for (let call = 0; call < callCount; call += 1) {
@@ -357,7 +416,27 @@ export function solveVrp(input: SolveInput): SolveResult {
     }
   }
 
-  const timedPin = (id: number) => isPinned[id] === 1 && heureMin[id] > 0;
+  const flexed = new Uint8Array(callCount);
+  const timedPin = (id: number) =>
+    flexed[id] === 0 && isPinned[id] === 1 && heureMin[id] > 0;
+
+  const siteKeys = calls.map((appel) => {
+    const site = (appel.site || "").trim().toLowerCase();
+    const ville = (appel.ville || "").trim().toLowerCase();
+    if (site) return `site:${site}|${ville}`;
+    if (appel.lat != null && appel.lng != null) {
+      // 3 décimales ≈ 100 m : assez pour recoller un même magasin géocodé
+      // deux fois, trop serré pour fusionner deux commerces d'une même ville.
+      return `geo:${appel.lat.toFixed(3)},${appel.lng.toFixed(3)}`;
+    }
+    const magasin = (appel.magasin || "")
+      .replace(/^sur place\s+\d+\s+/i, "")
+      .replace(/\s*\|\s*site\s*$/i, "")
+      .trim()
+      .toLowerCase();
+    return magasin || ville ? `name:${magasin}|${ville}` : "";
+  });
+  const siteKeyOf = (call: number): string => siteKeys[call] ?? "";
 
   const simulate = (
     stops: number[],
@@ -495,7 +574,7 @@ export function solveVrp(input: SolveInput): SolveResult {
 
   const pins = calls
     .map((appel, index) => ({ appel, index }))
-    .filter((item) => item.appel.planifie && !remote[item.index])
+    .filter((item) => item.appel.planifie && !remote[item.index] && !duplicate[item.index])
     .sort((a, b) => {
       const heure = parseMinutes(a.appel.heure || "99:00") - parseMinutes(b.appel.heure || "99:00");
       if (heure !== 0) return heure;
@@ -513,6 +592,15 @@ export function solveVrp(input: SolveInput): SolveResult {
   };
 
   for (let index = 0; index < callCount; index += 1) {
+    if (!duplicate[index]) continue;
+    unassigned.push({
+      appel: calls[index],
+      reason: "Doublon du même cas : une seule tâche est planifiée.",
+    });
+    placed[index] = 1;
+  }
+
+  for (let index = 0; index < callCount; index += 1) {
     if (pinKind[index] !== "later") continue;
     const when = calls[index].scheduledOn;
     unassigned.push({
@@ -522,40 +610,59 @@ export function solveVrp(input: SolveInput): SolveResult {
     placed[index] = 1;
   }
 
-  for (const pin of pins) {
-    if (pinKind[pin.index] !== "hard" || !pin.appel.heure) continue;
-    const named = techById.get(pin.appel.techId);
-    const day = pinDay[pin.index];
-    if (pin.appel.techId && named == null) {
-      unassigned.push({
-        appel: pin.appel,
-        reason: "Rendez-vous planifié : le technicien n'est pas présent.",
-      });
-      continue;
+  const pinForcesLateReturn = (index: number, tech: number): boolean => {
+    const leave = heureMin[index] + service[index];
+    const back = at(matrix.minutes, size, index, endNode(tech));
+    return leave + back > dayEnd[tech] + 0.01;
+  };
+
+  const tryFlexLatePin = (index: number, day: number, named: number | undefined): boolean => {
+    const previousLocked = locked[index];
+    const previousPinned = isPinned[index];
+    flexed[index] = 1;
+    isPinned[index] = 0;
+    if (named != null && !input.moveAssigned) locked[index] = named;
+    const choice = chooseInsertion(index, false, 400, day);
+    if (choice) {
+      commit(routeAt(choice.day, choice.tech), choice.stops, choice.evaluated);
+      placed[index] = 1;
+      locked[index] = previousLocked;
+      return true;
     }
-    if (named != null && placeTimedPin(pin.index, named, day)) continue;
-    if (named != null) {
-      unassigned.push({
-        appel: pin.appel,
-        reason: `Rendez-vous planifié incompatible avec un départ dès 5 h et un retour après ${ROAD_WINDOW.softEndLabel}.`,
-      });
-      continue;
-    }
-    let placedTech = false;
-    for (let tech = 0; tech < techCount; tech += 1) {
-      if (pinOnly[tech]) continue;
-      if (placeTimedPin(pin.index, tech, day)) {
-        placedTech = true;
-        break;
+    flexed[index] = 0;
+    isPinned[index] = previousPinned;
+    locked[index] = previousLocked;
+    return false;
+  };
+
+  const bestTimedTech = (index: number, day: number, named: number | undefined): number | null => {
+    const candidates: number[] = [];
+    if (named != null) candidates.push(named);
+    if (input.moveAssigned || named == null) {
+      for (let tech = 0; tech < techCount; tech += 1) {
+        if (pinOnly[tech] && tech !== named) continue;
+        if (!candidates.includes(tech)) candidates.push(tech);
       }
     }
-    if (!placedTech) {
-      unassigned.push({
-        appel: pin.appel,
-        reason: `Rendez-vous planifié incompatible avec un départ dès 5 h et un retour après ${ROAD_WINDOW.softEndLabel}.`,
-      });
+    let best: { tech: number; score: number } | null = null;
+    for (const tech of candidates) {
+      if (named != null && tech !== named && !canTake(tech, index) && locked[index] !== tech) {
+        if (!skillOk[tech * callCount + index] || !zoneAllows(tech, index)) continue;
+      }
+      if (tech !== named && !canTake(tech, index) && named != null) continue;
+      const route = routeAt(day, tech);
+      const next = route.stops.concat(index);
+      const evaluated = evaluate(next, tech);
+      if (!evaluated) continue;
+      const score =
+        assignmentScore(evaluated.driveMin, evaluated.finish, tech, next, day) +
+        homeMinutes(tech, index);
+      const namedBias = named != null && tech === named ? -12 : 0;
+      const total = score + namedBias;
+      if (!best || total < best.score - 0.5) best = { tech, score: total };
     }
-  }
+    return best?.tech ?? null;
+  };
 
   const dayAllowed = (call: number, day: number): boolean => {
     if (calls[call].type !== "reactif") return true;
@@ -574,7 +681,51 @@ export function solveVrp(input: SolveInput): SolveResult {
     let penalty = 0;
     for (let index = 1; index < stops.length; index += 1) {
       const leg = at(matrix.minutes, size, stops[index - 1], stops[index]);
-      if (leg > 45) penalty += 70;
+      if (leg > JUMP_MIN) penalty += JUMP_PENALTY;
+    }
+    return penalty;
+  };
+
+  const siteBonus = (stops: number[]): number => {
+    let bonus = 0;
+    for (let index = 1; index < stops.length; index += 1) {
+      const prev = stops[index - 1];
+      const id = stops[index];
+      const near = at(matrix.minutes, size, prev, id) <= SITE_NEAR_MIN;
+      const same = siteKeys[prev] !== "" && siteKeys[prev] === siteKeys[id];
+      if (near || same) bonus += SITE_BONUS;
+    }
+    return bonus;
+  };
+
+  const spreadPenalty = (stops: number[]): number => {
+    let span = 0;
+    for (let index = 1; index < stops.length; index += 1) {
+      span = Math.max(span, at(matrix.minutes, size, stops[index - 1], stops[index]));
+    }
+    return span * SPREAD_WEIGHT;
+  };
+
+  const farPenalty = (tech: number, stops: number[]): number => {
+    let penalty = 0;
+    for (const id of stops) {
+      const outbound = homeMinutes(tech, id);
+      if (outbound > FAR_ONE_WAY_MIN) {
+        penalty += (outbound - FAR_ONE_WAY_MIN) * FAR_PENALTY_PER_MIN;
+      }
+    }
+    return penalty;
+  };
+
+  const siteSplitPenalty = (day: number, tech: number, stops: number[]): number => {
+    const keys = new Set(stops.map(siteKeyOf).filter(Boolean));
+    if (keys.size === 0) return 0;
+    let penalty = 0;
+    for (let other = 0; other < techCount; other += 1) {
+      if (other === tech) continue;
+      for (const id of routeAt(day, other).stops) {
+        if (keys.has(siteKeyOf(id))) penalty += SITE_SPLIT_PENALTY;
+      }
     }
     return penalty;
   };
@@ -584,11 +735,21 @@ export function solveVrp(input: SolveInput): SolveResult {
     finish: number,
     tech: number,
     stops: number[],
+    day?: number,
   ): number => {
     const load = stops.length === 0 ? 0 : finish - dayStart[tech];
     let zone = 0;
     for (const id of stops) zone += zonePenalty(tech, id);
-    return driveMin + zone + load * LOAD_WEIGHT + jumpPenalty(stops);
+    return (
+      driveMin +
+      zone +
+      load * LOAD_WEIGHT +
+      jumpPenalty(stops) +
+      spreadPenalty(stops) +
+      farPenalty(tech, stops) -
+      siteBonus(stops) +
+      (day == null ? 0 : siteSplitPenalty(day, tech, stops))
+    );
   };
 
   type Choice = {
@@ -601,9 +762,15 @@ export function solveVrp(input: SolveInput): SolveResult {
     evaluated: { driveMin: number; driveKm: number; finish: number; depart: number };
   };
 
-  const chooseInsertion = (call: number, asPreventif: boolean, dayBias = 4): Choice | null => {
+  const chooseInsertion = (
+    call: number,
+    asPreventif: boolean,
+    dayBias = 4,
+    onlyDay?: number,
+  ): Choice | null => {
     const choices: Choice[] = [];
     for (let day = 0; day < days.length; day += 1) {
+      if (onlyDay != null && day !== onlyDay) continue;
       if (!dayAllowed(call, day)) continue;
       if (asPreventif && pmCount[day] >= quota) continue;
       for (let tech = 0; tech < techCount; tech += 1) {
@@ -616,6 +783,7 @@ export function solveVrp(input: SolveInput): SolveResult {
           route.finish,
           tech,
           route.stops,
+          day,
         );
         for (let pos = 0; pos <= route.stops.length; pos += 1) {
           const next = route.stops.slice();
@@ -627,7 +795,7 @@ export function solveVrp(input: SolveInput): SolveResult {
             tech,
             pos,
             extra:
-              assignmentScore(evaluated.driveMin, evaluated.finish, tech, next) -
+              assignmentScore(evaluated.driveMin, evaluated.finish, tech, next, day) -
               currentScore +
               penalty,
             load: route.stops.length === 0 ? 0 : route.finish - dayStart[tech],
@@ -683,9 +851,34 @@ export function solveVrp(input: SolveInput): SolveResult {
     return "Aucun créneau avant 17 h, retour au dépôt inclus.";
   };
 
+  for (const pin of pins) {
+    if (placed[pin.index]) continue;
+    if (pinKind[pin.index] !== "hard" || !pin.appel.heure) continue;
+    const named = techById.get(pin.appel.techId);
+    const day = pinDay[pin.index];
+    if (pin.appel.techId && named == null) {
+      unassigned.push({
+        appel: pin.appel,
+        reason: "Rendez-vous planifié : le technicien n'est pas présent.",
+      });
+      continue;
+    }
+    const lateTech = named ?? 0;
+    if (pinForcesLateReturn(pin.index, lateTech) && tryFlexLatePin(pin.index, day, named)) {
+      continue;
+    }
+    const chosen = bestTimedTech(pin.index, day, named);
+    if (chosen != null && placeTimedPin(pin.index, chosen, day)) continue;
+    if (named != null && chosen !== named && placeTimedPin(pin.index, named, day)) continue;
+    unassigned.push({
+      appel: pin.appel,
+      reason: `Rendez-vous planifié incompatible avec un départ dès 5 h et un retour après ${ROAD_WINDOW.softEndLabel}.`,
+    });
+  }
+
   const replanOrder = calls
     .map((appel, index) => ({ appel, index }))
-    .filter((item) => pinKind[item.index] === "replan" && !placed[item.index] && !remote[item.index])
+    .filter((item) => pinKind[item.index] === "replan" && !placed[item.index] && !remote[item.index] && !duplicate[item.index])
     .sort((a, b) => (a.appel.scheduledOn ?? "").localeCompare(b.appel.scheduledOn ?? "") || (a.appel.id < b.appel.id ? -1 : 1));
   for (const item of replanOrder) {
     const owner = techById.get(item.appel.techId);
@@ -708,7 +901,7 @@ export function solveVrp(input: SolveInput): SolveResult {
 
   for (let index = 0; index < callCount; index += 1) {
     const appel = calls[index];
-    if (pinKind[index] !== "hard" || appel.heure || placed[index]) continue;
+    if (pinKind[index] !== "hard" || appel.heure || placed[index] || duplicate[index]) continue;
     const choice = chooseInsertion(index, false, 400);
     if (!choice) {
       unassigned.push({
@@ -728,7 +921,8 @@ export function solveVrp(input: SolveInput): SolveResult {
         item.appel.type === "reactif" &&
         !item.appel.planifie &&
         !remote[item.index] &&
-        !placed[item.index],
+        !placed[item.index] &&
+        !duplicate[item.index],
     )
     .sort((a, b) => {
       if (overdue[a.index] !== overdue[b.index]) return overdue[b.index] - overdue[a.index];
@@ -751,7 +945,7 @@ export function solveVrp(input: SolveInput): SolveResult {
   const preventifs: number[] = [];
   for (let index = 0; index < callCount; index += 1) {
     if (calls[index].type !== "preventif" || calls[index].planifie) continue;
-    if (remote[index] || placed[index]) continue;
+    if (remote[index] || placed[index] || duplicate[index]) continue;
     preventifs.push(index);
   }
   const failed = new Set<number>();
@@ -875,8 +1069,8 @@ export function solveVrp(input: SolveInput): SolveResult {
                 const evaluated = evaluate(next, source.tech);
                 if (!evaluated) continue;
                 const delta =
-                  assignmentScore(evaluated.driveMin, evaluated.finish, source.tech, next) -
-                  assignmentScore(source.drive, source.finish, source.tech, source.stops);
+                  assignmentScore(evaluated.driveMin, evaluated.finish, source.tech, next, source.day) -
+                  assignmentScore(source.drive, source.finish, source.tech, source.stops, source.day);
                 if (delta <= bestDelta - 1) {
                   bestDelta = delta;
                   const snapshot = next;
@@ -896,10 +1090,10 @@ export function solveVrp(input: SolveInput): SolveResult {
               const targetEval = evaluate(targetNext, target.tech);
               if (!targetEval) continue;
               const delta =
-                assignmentScore(sourceEval.driveMin, sourceEval.finish, source.tech, sourceNext) +
-                assignmentScore(targetEval.driveMin, targetEval.finish, target.tech, targetNext) -
-                assignmentScore(source.drive, source.finish, source.tech, source.stops) -
-                assignmentScore(target.drive, target.finish, target.tech, target.stops);
+                assignmentScore(sourceEval.driveMin, sourceEval.finish, source.tech, sourceNext, source.day) +
+                assignmentScore(targetEval.driveMin, targetEval.finish, target.tech, targetNext, target.day) -
+                assignmentScore(source.drive, source.finish, source.tech, source.stops, source.day) -
+                assignmentScore(target.drive, target.finish, target.tech, target.stops, target.day);
               if (delta <= bestDelta - 1) {
                 bestDelta = delta;
                 apply = () => {
@@ -936,6 +1130,7 @@ export function solveVrp(input: SolveInput): SolveResult {
   const pool: number[] = [];
   for (let index = 0; index < callCount; index += 1) {
     if (calls[index].planifie || pinKind[index] !== "none") fixed[index] = 1;
+    if (duplicate[index]) fixed[index] = 1;
     if (calls[index].type === "preventif" && !calls[index].planifie) isPreventifFree[index] = 1;
     if (!fixed[index] && !remote[index]) pool.push(index);
   }
@@ -979,8 +1174,18 @@ export function solveVrp(input: SolveInput): SolveResult {
     routeCost: (route, stops, driveMin) => {
       let zone = 0;
       for (const id of stops) zone += zonePenalty(route.tech, id);
-      return driveMin + zone + jumpPenalty(stops);
+      return (
+        driveMin +
+        zone +
+        jumpPenalty(stops) +
+        spreadPenalty(stops) +
+        farPenalty(route.tech, stops) -
+        siteBonus(stops)
+      );
     },
+    siteKey: siteKeyOf,
+    siteRuin: true,
+    fillProb: 0,
     floor: floorTarget,
     floorPenalty: input.floorPenalty ?? FLOOR_PENALTY,
     floorPenaltyQuad: input.floorPenaltyQuad ?? FLOOR_PENALTY_QUAD,
@@ -996,6 +1201,59 @@ export function solveVrp(input: SolveInput): SolveResult {
     deadline: Date.now() + (input.improveMs ?? IMPROVE_MS),
   });
   twoOpt();
+
+  // Recolle les appels d'un même site restés sur deux techniciens le même jour.
+  for (let day = 0; day < days.length; day += 1) {
+    const owners = new Map<string, number[]>();
+    for (let tech = 0; tech < techCount; tech += 1) {
+      for (const id of routeAt(day, tech).stops) {
+        const key = siteKeyOf(id);
+        if (!key) continue;
+        const list = owners.get(key) ?? [];
+        if (!list.includes(tech)) list.push(tech);
+        owners.set(key, list);
+      }
+    }
+    for (const [key, techsOnSite] of owners) {
+      if (techsOnSite.length < 2) continue;
+      const host = techsOnSite[0];
+      for (const donor of techsOnSite.slice(1)) {
+        const source = routeAt(day, donor);
+        const moving = source.stops.filter(
+          (id) => siteKeyOf(id) === key && !timedPin(id) && (locked[id] < 0 || locked[id] === host),
+        );
+        if (moving.length === 0) continue;
+        if (moving.some((id) => !canTake(host, id))) continue;
+        const kept = source.stops.filter((id) => !moving.includes(id));
+        const sourceEval = evaluate(kept, donor);
+        if (!sourceEval) continue;
+        let targetStops = routeAt(day, host).stops.slice();
+        let targetEval = evaluate(targetStops, host);
+        let ok = true;
+        for (const id of moving) {
+          let best: { stops: number[]; evaluated: NonNullable<ReturnType<typeof evaluate>> } | null = null;
+          for (let pos = 0; pos <= targetStops.length; pos += 1) {
+            const next = targetStops.slice();
+            next.splice(pos, 0, id);
+            const evaluated = evaluate(next, host);
+            if (!evaluated) continue;
+            if (!best || evaluated.driveMin < best.evaluated.driveMin) {
+              best = { stops: next, evaluated };
+            }
+          }
+          if (!best) {
+            ok = false;
+            break;
+          }
+          targetStops = best.stops;
+          targetEval = best.evaluated;
+        }
+        if (!ok || !targetEval) continue;
+        commit(source, kept, sourceEval);
+        commit(routeAt(day, host), targetStops, targetEval);
+      }
+    }
+  }
 
   // Appels non placés : la recherche a pu en placer ou en retirer.
   for (let index = unassigned.length - 1; index >= 0; index -= 1) {
@@ -1066,12 +1324,14 @@ export function solveVrp(input: SolveInput): SolveResult {
       const travel = at(matrix.minutes, size, prev, id);
       const dist = at(matrix.km, size, prev, id);
       let arrival = time + travel;
-      if (isPinned[id] && heureMin[id] > arrival) arrival = heureMin[id];
+      if (timedPin(id) && heureMin[id] > arrival) arrival = heureMin[id];
       const leave = arrival + service[id];
       const appel = calls[id];
       let reason: string;
-      if (pinKind[id] === "replan") {
+          if (pinKind[id] === "replan") {
         reason = "RDV à replanifier";
+      } else if (flexed[id] && appel.heure) {
+        reason = `Rendez-vous NetSuite à ${appel.heure} avancé pour rentrer avant 17 h.`;
       } else if (appel.planifie && appel.heure) {
         reason = `Rendez-vous planifié à ${appel.heure} (${days[pinDay[id]] ?? days[0]}).`;
       } else if (appel.planifie) {
@@ -1095,15 +1355,24 @@ export function solveVrp(input: SolveInput): SolveResult {
       if (bookedFit[id]) {
         reason = `${reason} Durée sur place ramenée à ${service[id]} min : le rendez-vous suivant est déjà réservé.`;
       }
+      const homeNode = endNode(route.tech);
+      const lateReturn =
+        timedPin(id) && leave + at(matrix.minutes, size, id, homeNode) > end + 0.01;
+      const overtimeWarning = lateReturn
+        ? `Retour après 17 h imposé par le rendez-vous NetSuite de ${appel.heure} : fin sur place ${formatClockMin(leave)}, retour estimé ${formatClockMin(leave + at(matrix.minutes, size, id, homeNode))}.`
+        : undefined;
+      if (overtimeWarning) reason = `${reason} ${overtimeWarning}`;
       stops.push({
         appel: { ...appel, techId: techs[route.tech].id },
         minutesOnSite: service[id],
-        pinned: Boolean(isPinned[id]),
+        pinned: Boolean(isPinned[id]) && flexed[id] === 0,
         reason,
         driveMin: Math.round(travel),
         driveKm: Math.round(dist * 10) / 10,
         arriveMin: Math.round(arrival),
         leaveMin: Math.round(leave),
+        ...(flexed[id] && appel.heure ? { originalHeure: appel.heure } : {}),
+        ...(overtimeWarning ? { overtimeWarning } : {}),
       });
       driveMin += travel;
       driveKm += dist;
@@ -1112,6 +1381,9 @@ export function solveVrp(input: SolveInput): SolveResult {
     }
     const returnDriveMin = Math.round(at(matrix.minutes, size, prev, home));
     const returnDriveKm = Math.round(at(matrix.km, size, prev, home) * 10) / 10;
+    const finishMin = Math.round(time + returnDriveMin);
+    const withinWindow = time + at(matrix.minutes, size, prev, home) <= end;
+    const bookedOvertime = !withinWindow && stops.some((stop) => stop.overtimeWarning);
     return {
       techId: techs[route.tech].id,
       date: days[route.day],
@@ -1120,9 +1392,13 @@ export function solveVrp(input: SolveInput): SolveResult {
       totalDriveKm: Math.round((driveKm + returnDriveKm) * 10) / 10,
       returnDriveMin,
       returnDriveKm,
-      finishMin: Math.round(time + returnDriveMin),
+      finishMin,
       departMin: route.depart || dayStart[route.tech],
-      withinWindow: time + at(matrix.minutes, size, prev, home) <= end,
+      withinWindow,
+      bookedOvertime,
+      overtimeWarning: bookedOvertime
+        ? `Retour à ${formatClockMin(finishMin)} imposé par un rendez-vous fixe NetSuite (après 17 h).`
+        : undefined,
       plannerOvertime: (() => {
         if (route.stops.every((id) => timedPin(id))) return false;
         const bound = workBound(route.stops, route.tech);
@@ -1203,6 +1479,8 @@ export function solveVrp(input: SolveInput): SolveResult {
       returnDriveKm: route.returnDriveKm,
       finishMin: route.finishMin,
       departMin: route.departMin,
+      ...(route.bookedOvertime ? { bookedOvertime: true } : {}),
+      ...(route.overtimeWarning ? { overtimeWarning: route.overtimeWarning } : {}),
     })),
     })),
     unassigned,
@@ -1221,6 +1499,21 @@ export function solveVrp(input: SolveInput): SolveResult {
       floor: floorStats,
     },
   };
+}
+
+function formatClockMin(total: number): string {
+  const rounded = Math.max(0, Math.round(total));
+  const hours = Math.floor(rounded / 60);
+  const minutes = rounded % 60;
+  return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}`;
+}
+
+function preferSolverTask(left: Appel, right: Appel): Appel {
+  const score = (appel: Appel) =>
+    (appel.techId ? 8 : 0) + (appel.planifie ? 4 : 0) + (appel.heure ? 2 : 0);
+  const delta = score(right) - score(left);
+  if (delta !== 0) return delta > 0 ? right : left;
+  return right.id > left.id ? right : left;
 }
 
 function buildRemoteTrips(input: {

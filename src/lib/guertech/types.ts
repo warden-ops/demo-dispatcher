@@ -59,6 +59,8 @@ export type DayStop = {
   driveKm?: number;
   arriveMin?: number;
   leaveMin?: number;
+  originalHeure?: string;
+  overtimeWarning?: string;
 };
 
 export type TechRoute = {
@@ -75,6 +77,8 @@ export type TechRoute = {
   travelSource?: "haversine" | "google" | "osrm" | "mixed";
   /** Libellé du retour en fin de journée (dépôt, domicile, adresse saisie). */
   returnLabel?: string;
+  bookedOvertime?: boolean;
+  overtimeWarning?: string;
 };
 
 export type RemoteTripCall = {

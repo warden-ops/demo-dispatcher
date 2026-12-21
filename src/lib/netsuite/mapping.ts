@@ -22,8 +22,11 @@ export { normalizeLookup, villeFromAddress };
  * 35274 « Technicien Guertech », 228238 « Technicien Laval ».
  * La synchro prod vers sandbox met 35274 quand la tâche prod n'a personne
  * (Assigned est obligatoire à l'écriture), d'où la règle ci-dessous.
+ * 133 : compte de préparation observé sur le sandbox (tâches « Préparation »
+ * à 07:00, absent de la liste des techniciens mobiles). Une tâche qui lui
+ * est attribuée n'est pas un vrai rendez-vous de route.
  */
-export const PLACEHOLDER_TECH_IDS = new Set(["35274", "228238"]);
+export const PLACEHOLDER_TECH_IDS = new Set(["35274", "228238", "133"]);
 
 export type TaskExclusion = "sous-traitant" | "atelier";
 
@@ -257,7 +260,95 @@ export function mapAppelRows(rows: Record<string, unknown>[]): Appel[] {
     seen.add(appel.id);
     appels.push(appel);
   }
-  return appels;
+  return dedupeAppelsByCase(appels);
+}
+
+/**
+ * Deux tâches « Sur place » NOTSTART sur le même cas (même machine) ne
+ * doivent produire qu'un seul appel. Sinon le planificateur place le même
+ * travail deux fois, parfois chez deux techniciens le même jour.
+ *
+ * On garde les deux tâches seulement si elles portent des équipements
+ * distincts, ou si ce sont deux rendez-vous déjà attribués à de vrais
+ * techniciens à plus d'un jour d'écart (deux visites).
+ */
+export function dedupeAppelsByCase(appels: Appel[]): Appel[] {
+  const groups = new Map<string, Appel[]>();
+  for (const appel of appels) {
+    const key = appel.netsuiteId || appel.id;
+    const group = groups.get(key);
+    if (group) group.push(appel);
+    else groups.set(key, [appel]);
+  }
+  const kept: Appel[] = [];
+  for (const group of groups.values()) {
+    if (group.length === 1) {
+      kept.push(group[0]);
+      continue;
+    }
+    kept.push(...collapseCaseTasks(group));
+  }
+  const order = new Map(appels.map((appel, index) => [appel.id, index]));
+  kept.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
+  return kept;
+}
+
+function equipmentKey(appel: Appel): string {
+  return (appel.equipementDetail || appel.equipement || "").trim().toLowerCase();
+}
+
+function scheduledDay(appel: Appel): string {
+  return (appel.scheduledOn ?? "").slice(0, 10);
+}
+
+function daysApart(left: string, right: string): number {
+  if (!left || !right) return 0;
+  const a = Date.parse(`${left}T12:00:00Z`);
+  const b = Date.parse(`${right}T12:00:00Z`);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return 0;
+  return Math.abs(a - b) / 86_400_000;
+}
+
+function isDistinctVisit(left: Appel, right: Appel): boolean {
+  const leftEquip = equipmentKey(left);
+  const rightEquip = equipmentKey(right);
+  if (leftEquip && rightEquip && leftEquip !== rightEquip) return true;
+  if (
+    left.planifie &&
+    right.planifie &&
+    left.techId &&
+    right.techId &&
+    daysApart(scheduledDay(left), scheduledDay(right)) > 1
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function preferTask(left: Appel, right: Appel): Appel {
+  const score = (appel: Appel) => {
+    let value = 0;
+    if (appel.techId) value += 8;
+    if (appel.planifie) value += 4;
+    if (appel.heure) value += 2;
+    if (appel.scheduledOn) value += 1;
+    return value;
+  };
+  const delta = score(right) - score(left);
+  if (delta !== 0) return delta > 0 ? right : left;
+  return right.id > left.id ? right : left;
+}
+
+function collapseCaseTasks(group: Appel[]): Appel[] {
+  const clusters: Appel[][] = [];
+  for (const appel of group) {
+    const host = clusters.find((cluster) =>
+      cluster.every((other) => !isDistinctVisit(appel, other)),
+    );
+    if (host) host.push(appel);
+    else clusters.push([appel]);
+  }
+  return clusters.map((cluster) => cluster.reduce(preferTask));
 }
 
 function departmentAllowed(department: string): boolean {

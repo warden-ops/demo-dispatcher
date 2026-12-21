@@ -47,6 +47,12 @@ export type LnsContext = {
   minutes: (from: number, to: number) => number;
   /** Minutes de route du départ de la tournée jusqu'à un appel. */
   fromStart: (route: LnsRoute, call: number) => number;
+  /** Clé de site (même magasin / mêmes coordonnées). */
+  siteKey?: (call: number) => string;
+  /** La grappe emporte aussi les autres appels du même site. */
+  siteRuin?: boolean;
+  /** Probabilité d'un mouvement « remplir avec une grappe voisine ». */
+  fillProb?: number;
   seed?: number;
   maxIterations?: number;
   deadline: number;
@@ -270,20 +276,38 @@ export function improveRoutes(ctx: LnsContext): LnsStats {
       const dayRoutes = byDay.get(seedRoute.day)!;
       const stops = dayRoutes.flatMap((route) => removable(route).map((id) => ({ id, route })));
       if (stops.length === 0) continue;
+      const fill = (ctx.fillProb ?? 0) > 0 && random() < (ctx.fillProb ?? 0);
       const center = pick(stops).id;
-      const size = 3 + Math.floor(random() * 6);
+      const size = fill ? 2 + Math.floor(random() * 4) : 3 + Math.floor(random() * 6);
       const nearest = stops
         .map((item) => ({ ...item, d: ctx.minutes(center, item.id) }))
         .sort((a, b) => a.d - b.d)
         .slice(0, size);
-      affected = [...new Set(nearest.map((item) => item.route))];
+      const ids = new Set(nearest.map((item) => item.id));
+      if (ctx.siteRuin && ctx.siteKey) {
+        const keys = new Set([...ids].map((id) => ctx.siteKey!(id)).filter(Boolean));
+        for (const item of stops) {
+          if (keys.has(ctx.siteKey(item.id))) ids.add(item.id);
+        }
+      }
+      affected = [...new Set(
+        stops.filter((item) => ids.has(item.id)).map((item) => item.route),
+      )];
+      if (fill) {
+        const host = seedRoute.stops.length > 0 ? seedRoute : nearest[0]?.route ?? seedRoute;
+        if (!affected.includes(host)) affected = [host, ...affected];
+      }
       const before = snapshot(affected);
       const placedBefore = ctx.placed.slice();
       const pmBefore = ctx.pmCount.slice();
       const old = affected.reduce((sum, route) => sum + routeObjective(route), 0);
-      const ids = new Set(nearest.map((item) => item.id));
       const removed: number[] = [];
-      for (const route of affected) removed.push(...removeFrom(route, ids));
+      if (fill) {
+        // On retire peu d'arrêts et on tente d'insérer les voisins non placés.
+        for (const route of affected) removed.push(...removeFrom(route, ids));
+      } else {
+        for (const route of affected) removed.push(...removeFrom(route, ids));
+      }
       recreate(affected, nearbyPool(affected, removed), 1);
       const now = affected.reduce((sum, route) => sum + routeObjective(route), 0);
       const delta = now - old;
