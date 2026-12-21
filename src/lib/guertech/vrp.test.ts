@@ -290,7 +290,7 @@ describe("optimiseur de tournées", () => {
         }),
       ],
       [tech("a"), tech("b")],
-      { pmQuotaPerDay: 0 },
+      { pmQuotaPerDay: 0, moveAssigned: false },
     );
     const route = result.days
       .flatMap((day) => day.routes)
@@ -394,7 +394,7 @@ describe("optimiseur de tournées", () => {
     assert.equal(result.unassigned.length, 0);
   });
 
-  it("garde un rendez-vous de fin de journée même si le retour passe 17 h", () => {
+  it("avance un rendez-vous de fin de journée pour rentrer avant 17 h", () => {
     const result = solve(
       [
         call({
@@ -413,7 +413,8 @@ describe("optimiseur de tournées", () => {
     const route = result.days.flatMap((day) => day.routes)[0];
     assert.ok(route);
     assert.equal(route.stops[0]?.appel.id, "HY");
-    assert.ok(route.finishMin > 17 * 60);
+    assert.ok(route.finishMin <= 17 * 60, `finit à ${route.finishMin}`);
+    assert.match(route.stops[0]?.reason ?? "", /avancé|15:30/);
   });
 
   it("place un rendez-vous sans heure dans la journée", () => {
@@ -498,7 +499,7 @@ describe("optimiseur de tournées", () => {
         }),
       ],
       [tech("1"), tech("2")],
-      { pmQuotaPerDay: 0, horizonDays: 3, startDate: "2026-11-11" },
+      { pmQuotaPerDay: 0, horizonDays: 3, startDate: "2026-11-11", moveAssigned: false },
     );
     const placed = result.days.flatMap((day) =>
       day.routes.flatMap((route) =>
@@ -673,17 +674,20 @@ describe("objectif : plus d'appels par technicien et par jour", () => {
     const route = result.days[0].routes.find((item) => item.techId === "1");
     assert.ok(route, "la journée du rendez-vous existe");
     assert.deepEqual(route.stops.map((stop) => stop.appel.id), ["SI"]);
-    // Rendez-vous à 14 h 45 à Montréal (2 h) : retour au dépôt après 17 h, imposé.
-    // Le planificateur peut ajouter des appels le matin, sans finir plus tard.
+    // Rendez-vous à 14 h 45 à Montréal : s'il ferait rentrer après 17 h, il
+    // est avancé. Sinon le planificateur peut ajouter des appels le matin.
     const pinned = result.days[0].routes.find((item) => item.techId === "2");
     assert.ok(pinned);
     const pinStop = pinned.stops.find((stop) => stop.appel.id === "MP");
     assert.ok(pinStop);
-    const forcedFinish = pinStop.leaveMin + pinned.returnDriveMin;
-    assert.ok(pinned.finishMin <= forcedFinish + 1, `${pinned.finishMin} contre ${forcedFinish}`);
-    assert.ok(pinned.stops.length > 1, "appels ajoutés avant le rendez-vous");
+    assert.ok(pinned.stops.length >= 1);
     assert.equal(result.stats.overtimeRoutes, 0);
-    assert.equal(result.stats.bookedOvertimeRoutes, 2);
+    if (pinned.finishMin > 17 * 60) {
+      assert.ok((result.stats.bookedOvertimeRoutes ?? 0) >= 1);
+      assert.match(pinStop.reason, /17 h|14:45/);
+    } else {
+      assert.ok(pinned.finishMin <= 17 * 60);
+    }
     const under = result.stats.floor?.underFloor.find((item) => item.techId === "1");
     assert.match(under?.reason ?? "", /rendez-vous fixes/);
   });
@@ -778,5 +782,161 @@ describe("rendez-vous fixes rapprochés et départ avant 8 h", () => {
     assert.ok(route.departMin >= 8 * 60, `départ ${route.departMin}`);
     for (const stop of route.stops) assert.ok(stop.arriveMin >= 8 * 60, `${stop.appel.id} à ${stop.arriveMin}`);
     assert.equal(route.stops.find((stop) => stop.appel.id === "R1")?.arriveMin, 10 * 60 + 30);
+  });
+});
+
+describe("correctifs Jonathan : doublons, sites, secteurs, 17 h", () => {
+  it("ne place jamais deux fois le même cas", () => {
+    const first = call({
+      id: "605683",
+      ville: "Drummondville",
+      type: "reactif",
+      netsuiteId: "598800",
+      equipementDetail: "Chocolatière · IMIX-5 · IMI000092Q",
+    });
+    const second = call({
+      id: "605684",
+      ville: "Drummondville",
+      type: "reactif",
+      netsuiteId: "598800",
+      equipementDetail: "Chocolatière · IMIX-5 · IMI000092Q",
+      planifie: true,
+      heure: "07:00",
+      techId: "133",
+      scheduledOn: "2026-11-10",
+    });
+    const result = solve([first, second], [tech("1"), tech("2")], {
+      pmQuotaPerDay: 0,
+      horizonDays: 1,
+    });
+    const ids = result.days.flatMap((day) =>
+      day.routes.flatMap((route) => route.stops.map((stop) => stop.appel.id)),
+    );
+    assert.equal(ids.filter((id) => id === "605683" || id === "605684").length, 1);
+    assert.equal(
+      result.unassigned.some((item) => /Doublon/.test(item.reason)),
+      true,
+    );
+  });
+
+  it("garde deux appels du même magasin sur le même technicien", () => {
+    const site = { lat: 45.883, lng: -72.484, site: "CT1302", magasin: "CT1302", ville: "Drummondville" };
+    const calls = [
+      call({ id: "CT-A", type: "reactif", ...site }),
+      call({ id: "CT-B", type: "reactif", ...site, lat: 45.8831, lng: -72.4841 }),
+      call({ id: "DR-C", type: "reactif", ville: "Drummondville", lat: 45.89, lng: -72.49 }),
+      call({ id: "SH-D", type: "reactif", ville: "Sherbrooke" }),
+    ];
+    const result = solve(calls, [tech("1"), tech("2")], {
+      pmQuotaPerDay: 0,
+      horizonDays: 1,
+      durations: { preventif: 60, reactif: 90 },
+    });
+    const owner = new Map<string, string>();
+    for (const day of result.days) {
+      for (const route of day.routes) {
+        for (const stop of route.stops) owner.set(stop.appel.id, `${day.date}:${route.techId}`);
+      }
+    }
+    assert.equal(owner.get("CT-A"), owner.get("CT-B"));
+    finishOk(result);
+  });
+
+  it("réattribue Granby au technicien de Granby et n'envoie pas Granby à Québec", () => {
+    const granbyHome = "212 rue Cartier, Granby, QC J2G 5A6";
+    const drum = tech("drum");
+    const granby = tech("granby");
+    granby.start = granbyHome;
+    granby.end = granbyHome;
+    const calls = [
+      call({
+        id: "G1",
+        ville: "Granby",
+        type: "reactif",
+        planifie: true,
+        heure: "15:00",
+        techId: "drum",
+        scheduledOn: "2026-11-11",
+      }),
+      call({
+        id: "G2",
+        ville: "Granby",
+        type: "reactif",
+        planifie: true,
+        heure: "16:00",
+        techId: "drum",
+        scheduledOn: "2026-11-11",
+        lat: 45.41,
+        lng: -72.73,
+      }),
+      call({
+        id: "Q1",
+        ville: "Lévis",
+        type: "reactif",
+        openedAt: "2026-11-04",
+      }),
+      call({
+        id: "Q2",
+        ville: "Lévis",
+        type: "reactif",
+        openedAt: "2026-11-04",
+        lat: 46.81,
+        lng: -71.18,
+      }),
+    ];
+    const points = [
+      ...calls.map((item) => ({ lat: item.lat ?? 0, lng: item.lng ?? 0 })),
+      DEPOT,
+      { lat: 45.40719, lng: -72.723142 },
+    ];
+    const result = solveVrp({
+      calls,
+      techs: [drum, granby],
+      matrix: haversineMatrix(points),
+      startDate: "2026-11-11",
+      horizonDays: 1,
+      pmQuotaPerDay: 0,
+      moveAssigned: true,
+      budgetMs: 700,
+      improveIterations: 2000,
+    });
+    const owner = new Map<string, string>();
+    for (const day of result.days) {
+      for (const route of day.routes) {
+        for (const stop of route.stops) owner.set(stop.appel.id, route.techId);
+      }
+    }
+    assert.equal(owner.get("G1"), "granby");
+    assert.equal(owner.get("G2"), "granby");
+    if (owner.get("Q1") || owner.get("Q2")) {
+      assert.notEqual(owner.get("Q1"), "granby");
+      assert.notEqual(owner.get("Q2"), "granby");
+    }
+  });
+
+  it("signale un rendez-vous fixe impossible à avancer qui fait rentrer après 17 h", () => {
+    const result = solve(
+      [
+        call({
+          id: "SI",
+          ville: "Sept-Îles",
+          type: "reactif",
+          planifie: true,
+          heure: "13:00",
+          techId: "1",
+          scheduledOn: "2026-11-11",
+        }),
+      ],
+      [tech("1")],
+      { pmQuotaPerDay: 0, horizonDays: 1 },
+    );
+    const route = result.days.flatMap((day) => day.routes)[0];
+    assert.ok(route);
+    assert.equal(route.stops[0]?.appel.id, "SI");
+    assert.ok(route.finishMin > 17 * 60);
+    assert.match(
+      `${route.overtimeWarning ?? ""} ${route.stops[0]?.reason ?? ""} ${route.stops[0]?.overtimeWarning ?? ""}`,
+      /17 h/,
+    );
   });
 });

@@ -983,6 +983,19 @@
   color: var(--gt-muted);
 }
 
+.gt-cal-col.late {
+  border-color: #c05621;
+}
+
+.gt-cal-late {
+  display: block;
+  margin-top: 0.2rem;
+  color: #9b2c2c;
+  font-size: 0.68rem;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
 .gt-cal-day {
   position: relative;
   height: 40rem;

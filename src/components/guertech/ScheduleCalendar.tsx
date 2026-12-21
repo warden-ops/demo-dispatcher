@@ -11,6 +11,10 @@ import {
   workSummary,
 } from "@/lib/guertech/stop-preview";
 import { formatClock } from "@/lib/guertech/suggestions";
+import {
+  bookedOvertimeNotice,
+  stopOvertimeNotice,
+} from "@/lib/guertech/overtime-display";
 import type { DayStop, TechRoute } from "@/lib/guertech/types";
 
 type CalendarItem =
@@ -57,8 +61,7 @@ type ScheduleCalendarProps = {
 };
 
 const DAY_START = 7 * 60;
-const DAY_END = 18 * 60;
-const RANGE = DAY_END - DAY_START;
+const DEFAULT_DAY_END = 18 * 60;
 const HOUR_MARKS = [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18];
 const DEFAULT_TRAVEL_MIN = 20;
 
@@ -105,7 +108,9 @@ function buildTimeline(
     }
 
     let startMin = cursor;
-    if (stop.pinned && stop.appel.heure) {
+    if (stop.arriveMin != null && Number.isFinite(stop.arriveMin)) {
+      startMin = Math.max(cursor, stop.arriveMin);
+    } else if (stop.pinned && stop.appel.heure) {
       const pin = parseMinutes(stop.appel.heure);
       if (pin > startMin) startMin = pin;
     }
@@ -160,17 +165,33 @@ function buildTimeline(
   return items;
 }
 
-function topPct(startMin: number): number {
+function dayEndFor(routes: TechRoute[]): number {
+  let end = DEFAULT_DAY_END;
+  for (const route of routes) {
+    if (route.finishMin != null) end = Math.max(end, Math.ceil(route.finishMin / 60) * 60);
+  }
+  return end;
+}
+
+function hourMarksFor(dayEnd: number): number[] {
+  const marks = [...HOUR_MARKS];
+  for (let hour = 19; hour * 60 <= dayEnd; hour += 1) marks.push(hour);
+  return marks;
+}
+
+function topPct(startMin: number, dayEnd: number): number {
+  const range = dayEnd - DAY_START;
   return (
-    ((Math.max(DAY_START, Math.min(DAY_END, startMin)) - DAY_START) / RANGE) *
+    ((Math.max(DAY_START, Math.min(dayEnd, startMin)) - DAY_START) / range) *
     100
   );
 }
 
-function heightPct(startMin: number, endMin: number): number {
+function heightPct(startMin: number, endMin: number, dayEnd: number): number {
+  const range = dayEnd - DAY_START;
   const start = Math.max(DAY_START, startMin);
-  const end = Math.min(DAY_END, Math.max(start + 12, endMin));
-  return ((end - start) / RANGE) * 100;
+  const end = Math.min(dayEnd, Math.max(start + 12, endMin));
+  return ((end - start) / range) * 100;
 }
 
 export function ScheduleCalendar({
@@ -189,6 +210,9 @@ export function ScheduleCalendar({
   onSelectStop,
 }: ScheduleCalendarProps) {
   const columns = routes;
+  const dayEnd = dayEndFor(columns);
+  const hourMarks = hourMarksFor(dayEnd);
+  const range = dayEnd - DAY_START;
 
   const byTech = useMemo(() => {
     const map = new Map<string, PreventifSuggestion[]>();
@@ -244,11 +268,11 @@ export function ScheduleCalendar({
 
       <div className="gt-cal">
         <div className="gt-cal-hours" aria-hidden>
-          {HOUR_MARKS.map((hour) => (
+          {hourMarks.map((hour) => (
             <div
               key={hour}
               className="gt-cal-hour"
-              style={{ top: `${((hour * 60 - DAY_START) / RANGE) * 100}%` }}
+              style={{ top: `${((hour * 60 - DAY_START) / range) * 100}%` }}
             >
               {String(hour).padStart(2, "0")}:00
             </div>
@@ -266,10 +290,12 @@ export function ScheduleCalendar({
             const items = buildTimeline(route, techSuggestions);
             const selected = route.tech.id === selectedTechId;
             const jobCount = items.filter((item) => item.kind === "job").length;
+            const overtimeNotice = bookedOvertimeNotice(route);
+            const finishMin = route.finishMin;
             return (
               <div
                 key={route.tech.id}
-                className={`gt-cal-col${selected ? " on" : ""}`}
+                className={`gt-cal-col${selected ? " on" : ""}${overtimeNotice ? " late" : ""}`}
               >
                 <button
                   type="button"
@@ -287,28 +313,34 @@ export function ScheduleCalendar({
                       : route.google
                         ? " · trafic Google"
                         : " · estimé"}
+                    {finishMin != null
+                      ? ` · retour ${formatClock(finishMin)}`
+                      : ""}
                   </span>
+                  {overtimeNotice ? (
+                    <span className="gt-cal-late">{overtimeNotice}</span>
+                  ) : null}
                 </button>
                 <div className="gt-cal-day">
-                  {HOUR_MARKS.map((hour) => (
+                  {hourMarks.map((hour) => (
                     <div
                       key={hour}
                       className="gt-cal-gridline"
                       style={{
-                        top: `${((hour * 60 - DAY_START) / RANGE) * 100}%`,
+                        top: `${((hour * 60 - DAY_START) / range) * 100}%`,
                       }}
                     />
                   ))}
                   {items.map((item) => {
                     if (item.kind === "travel") {
-                      const h = heightPct(item.startMin, item.endMin);
+                      const h = heightPct(item.startMin, item.endMin, dayEnd);
                       if (h < 1.2) return null;
                       return (
                         <div
                           key={item.key}
                           className="gt-cal-travel"
                           style={{
-                            top: `${topPct(item.startMin)}%`,
+                            top: `${topPct(item.startMin, dayEnd)}%`,
                             height: `${h}%`,
                           }}
                           title={item.label}
@@ -324,8 +356,8 @@ export function ScheduleCalendar({
                           key={item.key}
                           className="gt-cal-suggest"
                           style={{
-                            top: `${topPct(item.startMin)}%`,
-                            height: `${Math.max(6, heightPct(item.startMin, item.endMin))}%`,
+                            top: `${topPct(item.startMin, dayEnd)}%`,
+                            height: `${Math.max(6, heightPct(item.startMin, item.endMin, dayEnd))}%`,
                           }}
                         >
                           <span className="gt-cal-event-time">
@@ -378,8 +410,8 @@ export function ScheduleCalendar({
                           item.stop.pinned ? " pinned" : ""
                         }${selectedStopId === appel.id ? " selected" : ""}`}
                         style={{
-                          top: `${topPct(item.startMin)}%`,
-                          height: `${Math.max(5.5, heightPct(item.startMin, item.endMin))}%`,
+                          top: `${topPct(item.startMin, dayEnd)}%`,
+                          height: `${Math.max(5.5, heightPct(item.startMin, item.endMin, dayEnd))}%`,
                         }}
                         title={`${stopTooltip(appel, `${item.arriveLabel} à ${item.leaveLabel}`)}${item.stop.reason ? `\n${item.stop.reason}` : ""}`}
                         onClick={() => onSelectStop?.(route.tech.id, appel.id)}
@@ -409,7 +441,15 @@ export function ScheduleCalendar({
                           </span>{" "}
                           {item.arriveLabel}–{item.leaveLabel}
                           {item.stop.pinned ? " · planifié" : ""}
+                          {item.stop.originalHeure
+                            ? ` · NetSuite ${item.stop.originalHeure}`
+                            : ""}
                         </span>
+                        {stopOvertimeNotice(item.stop, route.finishMin) ? (
+                          <span className="gt-cal-event-meta gt-cal-late">
+                            {stopOvertimeNotice(item.stop, route.finishMin)}
+                          </span>
+                        ) : null}
                         <span className="gt-cal-event-title">
                           {item.index + 1}. {shortTitle(appel.magasin)}
                         </span>

@@ -210,11 +210,11 @@ describe("mapping SuiteQL", () => {
   it("exclut les tâches sous-traitées et le client Atelier", () => {
     const base = { task_id: "1", case_id: "2", case_type: "7", address: "1 rue A, Granby QC" };
     const sub = { ...base, tech_id: "35274", subcontractor_case: "T" };
-    const vendor = { ...base, task_id: "3", tech_id: "35274", subcontractor_case: "F", subcontractor_id: "991" };
-    const atelier = { ...base, task_id: "4", customer: "Atelier", site: "Appel de service 66386 Atelier | Site" };
-    const free = { ...base, task_id: "5", tech_id: "35274", subcontractor_case: "F" };
-    const nobody = { ...base, task_id: "6" };
-    const pinned = { ...base, task_id: "7", tech_id: "124", start_time: "09:00" };
+    const vendor = { ...base, task_id: "3", case_id: "3", tech_id: "35274", subcontractor_case: "F", subcontractor_id: "991" };
+    const atelier = { ...base, task_id: "4", case_id: "4", customer: "Atelier", site: "Appel de service 66386 Atelier | Site" };
+    const free = { ...base, task_id: "5", case_id: "5", tech_id: "35274", subcontractor_case: "F" };
+    const nobody = { ...base, task_id: "6", case_id: "6" };
+    const pinned = { ...base, task_id: "7", case_id: "7", tech_id: "124", start_time: "09:00" };
     assert.equal(classifyTaskRow(sub), "sous-traitant");
     assert.equal(classifyTaskRow(vendor), "sous-traitant");
     assert.equal(classifyTaskRow(atelier), "atelier");
@@ -250,6 +250,62 @@ describe("mapping SuiteQL", () => {
     assert.equal(appel.details, "09/11 RECALL : Impossible\nL'unité affiche un défaut");
     assert.equal(appel.planifie, false);
     assert.equal(cleanDetails("a &amp; b<br/>c"), "a & b\nc");
+  });
+
+  it("déduplique deux tâches NOTSTART du même cas et ignore le compte 133", () => {
+    const rows = [
+      {
+        task_id: "605683",
+        case_id: "598800",
+        casenumber: "CASE19396",
+        case_type: "7",
+        case_status: "Préparation",
+        site: "COUCHE-TARD INC - LAVAL : CT1057",
+        address: "Drummondville QC",
+        equipment: "Chocolatière · IMIX-5 · IMI000092Q",
+        start_date: "2026-12-15",
+        opened_at: "2026-12-09",
+      },
+      {
+        task_id: "605684",
+        case_id: "598800",
+        casenumber: "CASE19396",
+        case_type: "7",
+        case_status: "Préparation",
+        site: "COUCHE-TARD INC - LAVAL : CT1057",
+        address: "Drummondville QC",
+        equipment: "Chocolatière · IMIX-5 · IMI000092Q",
+        tech_id: "133",
+        start_time: "07:00",
+        start_date: "2026-12-15",
+        opened_at: "2026-12-09",
+      },
+    ];
+    const appels = mapAppelRows(rows);
+    assert.equal(appels.length, 1);
+    assert.equal(appels[0]?.netsuiteId, "598800");
+    assert.equal(appels[0]?.techId, "");
+    assert.equal(appels[0]?.planifie, false);
+  });
+
+  it("garde deux visites du même cas si les équipements diffèrent", () => {
+    const appels = mapAppelRows([
+      {
+        task_id: "1",
+        case_id: "10",
+        case_type: "7",
+        address: "Granby QC",
+        equipment: "Espresso · BW3 · AAA",
+      },
+      {
+        task_id: "2",
+        case_id: "10",
+        case_type: "7",
+        address: "Granby QC",
+        equipment: "Chocolatière · IMIX · BBB",
+      },
+    ]);
+    assert.equal(appels.length, 2);
   });
 
   it("garde le filtre des copies prod dans la requête d'appels", () => {

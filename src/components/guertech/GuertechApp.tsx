@@ -38,6 +38,7 @@ import {
   todayIsoDate,
 } from "@/lib/guertech/suggest-form";
 import { formatDayLabel, formatHoursFr } from "@/lib/guertech/calendar";
+import { formatClock } from "@/lib/guertech/suggestions";
 import {
   suggestPreventifs,
   type PreventifSuggestion,
@@ -62,6 +63,8 @@ type PlanRouteResponse = {
   returnDriveMin: number;
   returnDriveKm: number;
   finishMin: number;
+  bookedOvertime?: boolean;
+  overtimeWarning?: string;
 };
 
 type PlanDayResponse = {
@@ -128,6 +131,8 @@ function toTechRoutes(
         returnDriveKm: plan?.returnDriveKm ?? 0,
         finishMin: plan?.finishMin,
         travelSource: source,
+        bookedOvertime: plan?.bookedOvertime,
+        overtimeWarning: plan?.overtimeWarning,
       };
     });
 }
@@ -1070,7 +1075,18 @@ function Workspace() {
           setUnassigned(plan.unassigned);
           setRemoteTrips(plan.remoteTrips ?? []);
           setPlanStats(plan.stats);
-          setOvertimeWarnings([]);
+          const bookedWarnings = (selected?.routes ?? [])
+            .filter((route) => (route.finishMin ?? 0) > 17 * 60)
+            .map((route) => ({
+              techId: route.tech.id,
+              techName: route.tech.name.split(" · ")[0],
+              finishMin: route.finishMin ?? 17 * 60,
+              finishLabel: formatClock(route.finishMin ?? 17 * 60),
+              softEndMin: 17 * 60,
+              overtimeMin: Math.max(0, (route.finishMin ?? 17 * 60) - 17 * 60),
+              source: "estimate" as const,
+            }));
+          setOvertimeWarnings(bookedWarnings);
           setOvertimeIgnored(false);
           const travelLabel = plan.stats.travelWarning
             ? plan.stats.travelWarning
@@ -1466,7 +1482,7 @@ function Workspace() {
                   checked={moveAssigned === true}
                   onChange={() => setMoveAssigned(true)}
                 />
-                Oui — n&apos;unlock pas les planifiés
+                Oui — peut réattribuer les rendez-vous déjà pris
               </label>
               {moveAssigned === null ? (
                 <em style={{ color: "var(--gt-muted)", fontSize: "0.8rem" }}>
